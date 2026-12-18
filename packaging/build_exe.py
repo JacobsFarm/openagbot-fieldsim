@@ -43,8 +43,15 @@ def copy_tree(src, dst, ignore=None):
     shutil.copytree(src, dst, ignore=ignore)
 
 
+# Wat in .gitignore staat voor de voorbeeldwereld (eigen editor-aanpassingen, backups, cache) hoort ook niet in de release.
+def _example_ignore(src, names):
+    skip = {"farm.json", "backups", "cache", "wachtrijen.json", "__pycache__"}
+    return [n for n in names
+            if n in skip or (n.startswith("veldmissie_") and n.endswith(".json") and n != "veldmissie_driehoek.json")]
+
+
 def add_worlds():
-    copy_tree(os.path.join(ROOT, "worlds", "example"), os.path.join(APP, "worlds", "example"))
+    copy_tree(os.path.join(ROOT, "worlds", "example"), os.path.join(APP, "worlds", "example"), ignore=_example_ignore)
     for name in ("README.md", "PLAN.md"):
         shutil.copy2(os.path.join(ROOT, name), APP)
 
@@ -67,13 +74,13 @@ def add_agbot(agbot_dir: str):
             shutil.copy2(os.path.join(agbot_dir, name), dst)
 
 
-def installer():
+def installer(version: str | None = None):
     iss = os.path.join(ROOT, "packaging", "installer.iss")
     exe = shutil.which("iscc") or r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
     if not os.path.exists(exe):
         print("Inno Setup niet gevonden; installer overgeslagen (dist/openagbot-fieldsim kan ook als zip)")
         return
-    run([exe, iss])
+    run([exe] + ([f"/DAppVersion={version}"] if version else []) + [iss])
 
 
 def main():
@@ -81,6 +88,7 @@ def main():
     ap.add_argument("--with-agbot", metavar="DIR")
     ap.add_argument("--installer", action="store_true")
     ap.add_argument("--skip-ui", action="store_true")
+    ap.add_argument("--version", help="versienummer voor de installer (standaard uit installer.iss)")
     args = ap.parse_args()
     if not args.skip_ui:
         build_ui()
@@ -89,7 +97,7 @@ def main():
     if args.with_agbot:
         add_agbot(args.with_agbot)
     if args.installer:
-        installer()
+        installer(args.version)
     print(f"klaar: {os.path.join(APP, 'openagbot-fieldsim.exe')}")
 
 

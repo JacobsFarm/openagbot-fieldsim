@@ -1,6 +1,8 @@
 ; Inno Setup-script: maakt dist/openagbot-fieldsim-setup.exe van dist/openagbot-fieldsim/ (eerst packaging/build_exe.py draaien).
 #define AppName "OpenAgbot FieldSim"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
 
 [Setup]
 AppId={{4B5E1F2A-7C1D-4C8E-9C61-5A0B1F0E2D11}
@@ -11,7 +13,7 @@ DefaultDirName={localappdata}\Programs\openagbot-fieldsim
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
-OutputBaseFilename=openagbot-fieldsim-setup
+OutputBaseFilename=openagbot-fieldsim-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
 LicenseFile=

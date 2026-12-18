@@ -18,6 +18,53 @@
   let form = $state({ name: '', url: 'http://192.168.4.1:8000', kind: 'openagbot' });
   let probe = $state(null);                // uitkomst van 'Test'
   let busy = $state(false);
+  let photos = $state({});                 // {id: {url, kb, t}} laatste foto op verzoek
+  let videoKey = $state({});               // {id: n}: nieuwe n = beeld opnieuw verbinden
+
+  const dataModes = {
+    zuinig: 'Zuinig: 1x/s tijdens werk, elke 4 s bij stilstand. Camera alleen als je hem aanzet: klein beeld, 4 fps, na 5 min uit.',
+    normaal: 'Normaal: 5x/s live. Camera alleen als je hem aanzet: groter beeld, 10 fps, blijft aan tot je hem uitzet.',
+  };
+
+  function fmtKb(kb) {
+    if (kb == null) return '-';
+    return kb < 1000 ? `${kb.toFixed(kb < 10 ? 1 : 0)} kB` : `${(kb / 1024).toFixed(1)} MB`;
+  }
+
+  function totalKb(d) {
+    return d ? Object.values(d.kb).reduce((a, b) => a + b, 0) : 0;
+  }
+
+  async function setDataMode(r, mode) {
+    if (await run('Datastand', () => put(`/api/fleet/${r.id}`, { data_mode: mode })))
+      toast?.('vloot', `${r.name}: datastand ${mode}`);
+  }
+
+  async function setVideo(r, on) {
+    const d = await run('Camerabeeld', () => post(`/api/fleet/${r.id}/video`, { on }));
+    if (d && on) videoKey = { ...videoKey, [r.id]: (videoKey[r.id] ?? 0) + 1 };
+  }
+
+  async function takePhoto(r) {
+    await run('Foto', async () => {
+      const res = await fetch(`/api/fleet/${r.id}/photo`);
+      if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+      const blob = await res.blob();
+      if (photos[r.id]) URL.revokeObjectURL(photos[r.id].url);
+      photos = { ...photos, [r.id]: { url: URL.createObjectURL(blob), kb: blob.size / 1024, t: new Date() } };
+    });
+  }
+
+  function closePhoto(id) {
+    if (photos[id]) URL.revokeObjectURL(photos[id].url);
+    const { [id]: _, ...rest } = photos;
+    photos = rest;
+  }
+
+  // Wie de details dichtklapt of de tab verlaat zet het beeld uit: dan gaat er ook echt niets meer over de lijn
+  $effect(() => () => {
+    for (const r of robots) if (r.data?.video_on) post(`/api/fleet/${r.id}/video`, { on: false }).catch(() => {});
+  });
 
   async function run(what, fn) {
     busy = true;
@@ -62,6 +109,8 @@
   }
 
   async function toggleOpen(r) {
+    const prev = robots.find((x) => x.id === open);
+    if (prev?.data?.video_on) setVideo(prev, false);        // beeld van de robot die dichtgaat: uit
     open = open === r.id ? null : r.id;
     editing = null;
     if (open && r.online && r.capabilities.includes('missions')) loadMissions(r.id);
@@ -150,6 +199,11 @@
         <span class:warn={t.battery_soc != null && t.battery_soc < 0.25}><em>accu</em>{t.battery_v != null ? `${t.battery_v.toFixed(1)} V` : '-'}{t.battery_soc != null
           ? ` · ${Math.round(t.battery_soc * 100)} %` : ''}</span>
         <span class:warn={r.latency_ms > 400}><em>verbinding</em>{r.latency_ms?.toFixed(0) ?? '-'} ms</span>
+        {#if r.data}
+          <span class="span2" title="Ontvangen sinds verbinden: telemetrie {fmtKb(r.data.kb.telemetry)}, camera {fmtKb(r.data.kb.video)}, foto's {fmtKb(r.data.kb.photo)}">
+            <em>data</em><b class="mode {r.data.mode}">{r.data.mode}</b> · {r.data.kb_per_min.toFixed(r.data.kb_per_min < 10 ? 1 : 0)} kB/min
+            · {fmtKb(totalKb(r.data))} totaal{#if r.data.video_on} · <span class="live">● camera aan</span>{/if}</span>
+        {/if}
       </div>
       {#if t.mission?.percent != null}
         <div class="prog"><div style="width:{Math.min(100, t.mission.percent)}%;background:{r.color}"></div></div>
@@ -175,6 +229,47 @@
             <button onclick={() => (editing = null)}>Annuleer</button>
             <button class="primary" disabled={busy} onclick={saveEdit}>Bewaar</button></div>
         {:else}
+          <div class="sec">Datastand</div>
+          <div class="row seg">
+            {#each Object.keys(dataModes) as m}
+              <button class:active={r.data?.mode === m} disabled={busy} onclick={() => setDataMode(r, m)}>{m}</button>
+            {/each}
+          </div>
+          <div class="tiny muted">{dataModes[r.data?.mode ?? 'zuinig']}</div>
+
+          {#if r.capabilities.includes('camera') && r.online}
+            <div class="sec">Camera <span class="muted tiny">· alleen op verzoek</span></div>
+            {#if t?.camera === false}
+              <div class="tiny muted">Deze robot meldt geen camera.</div>
+            {:else}
+              {#if r.data?.video_on}
+                <!-- svelte-ignore a11y_missing_attribute -->
+                {#key videoKey[r.id]}
+                  <img class="cam" src={`/api/fleet/${r.id}/video?k=${videoKey[r.id] ?? 0}`} alt="Live camerabeeld van {r.name}" />
+                {/key}
+              {/if}
+              {#if photos[r.id]}
+                <div class="photo">
+                  <img class="cam" src={photos[r.id].url} alt="Foto van {r.name}" />
+                  <div class="tiny muted num">foto {photos[r.id].t.toLocaleTimeString()} · {fmtKb(photos[r.id].kb)}
+                    <button class="link" onclick={() => closePhoto(r.id)}>sluit</button></div>
+                </div>
+              {/if}
+              <div class="row wrap">
+                {#if r.data?.video_on}
+                  <button class="primary" onclick={() => setVideo(r, false)}>Live beeld uit</button>
+                  <span class="tiny muted num">{r.data.video.breedte} px · {r.data.video.fps} fps{r.data.video_left_s != null
+                    ? ` · nog ${fmtAge(r.data.video_left_s)}` : ''}</span>
+                {:else}
+                  <button disabled={busy} onclick={() => setVideo(r, true)}
+                    title="Kost ongeveer {r.data?.mode === 'normaal' ? '2-5' : '0,5-1,5'} MB per minuut">Live beeld aan</button>
+                {/if}
+                <button disabled={busy} onclick={() => takePhoto(r)} title="Eén beeld van nu (~20-60 kB)">Foto</button>
+              </div>
+              <div class="tiny muted">Detectiefoto's en opnames blijven op de robot en worden niet live gesynchroniseerd.</div>
+            {/if}
+          {/if}
+
           {#if r.capabilities.includes('missions') && r.online}
             <div class="sec">Missies op de robot</div>
             {#each missions[r.id] ?? [] as m}
@@ -273,4 +368,14 @@
   input[type="color"] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line); background: transparent; }
   .addbtn { width: 100%; border-style: dashed; color: var(--muted); }
   .hint { margin-top: 8px; line-height: 1.4; }
+  .grid .span2 { grid-column: 1 / -1; }
+  .mode { font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.06em; }
+  .mode.zuinig { color: var(--green); }
+  .mode.normaal { color: var(--amber); }
+  .live { color: var(--red); }
+  .seg { gap: 4px; }
+  .seg button { flex: 1; text-transform: capitalize; }
+  .cam { width: 100%; border-radius: 4px; background: #000; display: block; min-height: 60px; }
+  .photo { display: flex; flex-direction: column; gap: 3px; }
+  button.link { background: none; border: none; padding: 0 4px; color: var(--accent); text-decoration: underline; }
 </style>

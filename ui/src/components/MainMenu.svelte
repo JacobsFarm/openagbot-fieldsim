@@ -3,8 +3,9 @@
   import Controls from './Controls.svelte';
   import Icon from './Icon.svelte';
   import SettingsPanel from './SettingsPanel.svelte';
+  import UpdateBanner from './UpdateBanner.svelte';
 
-  let { worlds = [], current = '', scene = null, sim = null, loading = false, settings, onSet, onStart, onWorld,
+  let { worlds = [], current = '', defaultWorld = '', onDefault, scene = null, sim = null, loading = false, settings, onSet, onStart, onWorld,
     onEdit } = $props();
   let view = $state('wereld');           // rechterkolom: wereld | instellingen | besturing
 
@@ -42,6 +43,8 @@
       {/each}
     </nav>
 
+    <UpdateBanner />
+
     <div class="foot">
       <span class="dot" class:ok={sim?.agbot?.running}></span>{backend}
       <span class="sep"></span>Enter = start
@@ -62,6 +65,13 @@
           </button>
         {/each}
       </div>
+      {#if worlds.length > 1}
+        <label class="startup">Bij het opstarten laden
+          <select value={defaultWorld} onchange={(e) => onDefault?.(e.currentTarget.value)}>
+            {#each worlds as w}<option value={w.name}>{w.label}</option>{/each}
+          </select>
+        </label>
+      {/if}
       {#if scene}
         <div class="stats">
           <div><b class="num">{scene.fields.length}</b><span>velden</span></div>
@@ -129,6 +139,9 @@
   .head { font-family: var(--display); font-size: 24px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
     margin-bottom: 12px; }
   .worlds { display: flex; flex-direction: column; gap: 6px; }
+  .startup { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px;
+    font-size: 13px; color: var(--muted); }
+  .startup select { flex: 1; max-width: 60%; }
   .card { display: flex; align-items: center; gap: 12px; text-align: left; min-height: 54px; padding: 8px 12px; }
   .card .pick { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line-strong); display: grid;
     place-items: center; flex: none; }

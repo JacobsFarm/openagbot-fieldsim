@@ -26,6 +26,9 @@ class FakeRobot:
                       "geofence": {"vooruit": True, "achteruit": True, "reden": ""}, "drive_fault": None}
         self.posts: list[tuple[str, dict]] = []
         self.puts: list[str] = []
+        self.gets: list[str] = []
+        self.compact: dict | None = None       # gezet = nieuwe software met /api/vloot/live
+        self.camera = False
         robot = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -44,9 +47,26 @@ class FakeRobot:
                 n = int(self.headers.get("Content-Length") or 0)
                 return json.loads(self.rfile.read(n) or b"{}")
 
+            def _raw(self, body: bytes, ctype: str):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_GET(self):
                 path = self.path.split("?")[0]
-                if path == "/api/status":
+                robot.gets.append(self.path)
+                if path == "/api/vloot/live" and robot.compact is not None:
+                    self._send(robot.compact)
+                elif path == "/api/video_feed" and robot.camera:
+                    frame = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + b"\xff\xd8" + b"x" * 1000 + b"\r\n"
+                    self._raw(frame * 3, "multipart/x-mixed-replace; boundary=frame")
+                elif path == "/api/video/foto" and robot.camera:
+                    self._raw(b"\xff\xd8" + b"y" * 2000, "image/jpeg")
+                elif path in ("/api/video_feed", "/api/video/foto"):
+                    self._send({"detail": "Camera niet beschikbaar"}, 503)
+                elif path == "/api/status":
                     self._send(robot.state)
                 elif path == "/api/info":
                     self._send({"naam": "Bruut OpenAgbot", "api": 2, "simulatie": False,
@@ -327,3 +347,108 @@ def test_api(client, fleet, robot):
 
     assert client.delete("/api/fleet/bruut-1").status_code == 200
     assert client.get("/api/fleet").json()["robots"] == []
+
+
+# ---------------------------------------------------------------------- data sparen
+COMPACT = {"t": 1.0, "lat": LAT0, "lon": LON0, "fix": 4, "fix_soort": "RTK fixed", "sats": 25, "heading": 45.0,
+           "heading_geldig": True, "speed_kmh": 3.2, "correctie_leeftijd_s": 0.8, "stuur": [2.0, 1.5],
+           "accu_v": 53.9, "soc_pct": 64, "modus": "mission", "state": "RIJDEN", "bericht": "baan 2",
+           "missie": {"naam": "achterkamp", "procent": 12.5, "segment_label": "baan 2", "resterend_min": 20.0,
+                      "afwijking_m": 0.03, "werktuig_omlaag": True},
+           "fout": None, "geofence": None, "camera": True}
+
+
+def test_compact_telemetry_one_request_per_tick(robot):
+    robot.compact = dict(COMPACT)
+    a = OpenAgbotAdapter(robot.url)
+    for _ in range(6):
+        t = a.telemetry()
+    assert robot.gets == ["/api/vloot/live"] * 6           # geen losse status/steering/motors/missie meer
+    assert (t.lat, t.heading, t.speed_kmh, t.mode, t.message) == (LAT0, 45.0, 3.2, "mission", "baan 2")
+    assert (t.wheel_left_deg, t.wheel_right_deg, t.battery_soc, t.camera) == (2.0, 1.5, 0.64, True)
+    assert t.mission == {"name": "achterkamp", "percent": 12.5, "segment_label": "baan 2", "remaining_min": 20.0,
+                         "xte_m": 0.03, "implement_down": True}
+    assert 0 < a.rx_bytes < 6 * 1500                         # telt mee, en het blijft klein
+
+
+def test_old_software_falls_back_once(robot):
+    a = OpenAgbotAdapter(robot.url)
+    a.telemetry()
+    a.telemetry()
+    assert robot.gets.count("/api/vloot/live") == 1          # één keer geprobeerd, daarna de oude weg
+    assert "/api/status" in robot.gets
+
+
+def test_poll_interval_follows_data_mode(robot):
+    robot.compact = dict(COMPACT, modus="idle", speed_kmh=0.0)
+    link = RobotLink(RobotConfig("r1", "Bruut 1", robot.url))
+    assert link.config.data_mode == "zuinig"
+    assert link.interval() == manager.RETRY_S                # nog niet verbonden
+    link.poll_once()
+    assert link.interval() == 4.0                            # zuinig en stilstaan
+    robot.compact = dict(COMPACT)
+    link.poll_once()
+    assert link.interval() == 1.0                            # zuinig en aan het werk
+    link.config.data_mode = "normaal"
+    assert link.interval() == manager.POLL_S
+    s = link.snapshot()
+    assert s["data"]["mode"] == "normaal" and s["data"]["kb"]["telemetry"] > 0 and not s["data"]["video_on"]
+
+
+def test_data_mode_persisted_and_validated(fleet, tmp_path):
+    fleet.add("Bruut 1", "http://192.168.4.1:8000", data_mode="normaal")
+    assert FleetManager(str(tmp_path / "fleet.json"), autostart=False).get("bruut-1").config.data_mode == "normaal"
+    with pytest.raises(ValueError, match="datastand"):
+        fleet.update("bruut-1", data_mode="turbo")
+    fleet.update("bruut-1", data_mode="zuinig")
+    assert fleet.get("bruut-1").config.data_mode == "zuinig"
+    old = json.loads((tmp_path / "fleet.json").read_text())
+    for r in old["robots"]:
+        r.pop("data_mode")                                   # fleet.json van voor de datastand
+    (tmp_path / "fleet.json").write_text(json.dumps(old))
+    assert FleetManager(str(tmp_path / "fleet.json"), autostart=False).get("bruut-1").config.data_mode == "zuinig"
+
+
+def test_video_is_opt_in_and_counted(client, fleet, robot, monkeypatch):
+    robot.camera = True
+    robot.compact = dict(COMPACT)
+    client.post("/api/fleet", json={"name": "Bruut 1", "url": robot.url})
+    l = fleet.get("bruut-1")
+    l.poll_once()
+    # Uit tot je hem aanzet: er gaat dan niets naar de camera van de robot
+    assert client.get("/api/fleet/bruut-1/video").status_code == 409
+    assert not any(g.startswith("/api/video_feed") for g in robot.gets)
+
+    assert client.post("/api/fleet/bruut-1/video", json={"on": True}).json()["video_on"] is True
+    left = fleet.snapshot()["robots"][0]["data"]["video_left_s"]
+    assert 290 <= left <= 300                                 # zuinig: na 5 min vanzelf uit
+    r = client.get("/api/fleet/bruut-1/video")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("multipart/x-mixed-replace")
+    assert r.content.count(b"--frame") == 3
+    feed = [g for g in robot.gets if g.startswith("/api/video_feed")][-1]
+    assert "breedte=480" in feed and "fps=4" in feed          # klein en traag in de zuinige stand
+    assert l.data_bytes["video"] == len(r.content)
+
+    p = client.get("/api/fleet/bruut-1/photo")
+    assert p.status_code == 200 and p.headers["content-type"] == "image/jpeg" and l.data_bytes["photo"] == 2002
+
+    client.put("/api/fleet/bruut-1", json={"data_mode": "normaal"})
+    assert fleet.snapshot()["robots"][0]["data"]["video_left_s"] is None   # normaal: geen tijdslimiet
+    client.get("/api/fleet/bruut-1/video")
+    assert "breedte=800" in [g for g in robot.gets if g.startswith("/api/video_feed")][-1]
+
+    client.post("/api/fleet/bruut-1/video", json={"on": False})
+    assert client.get("/api/fleet/bruut-1/video").status_code == 409
+    assert client.put("/api/fleet/bruut-1", json={"data_mode": "turbo"}).status_code == 400
+
+    # Verlopen opt-in = uit
+    client.put("/api/fleet/bruut-1", json={"data_mode": "zuinig"})
+    client.post("/api/fleet/bruut-1/video", json={"on": True})
+    l.video_until = 0.0
+    assert client.get("/api/fleet/bruut-1/video").status_code == 409
+
+
+def test_photo_without_camera_is_clean_error(client, fleet, robot):
+    client.post("/api/fleet", json={"name": "Bruut 1", "url": robot.url})
+    r = client.get("/api/fleet/bruut-1/photo")
+    assert r.status_code == 502 and "Camera niet beschikbaar" in r.json()["detail"]

@@ -1,6 +1,7 @@
 """HTTP/WebSocket-API van de sim, en de UI als statische bestanden.
 
-  GET  /api/worlds                       werelden in worlds/
+  GET  /api/worlds                       werelden in worlds/ (+ welke er geopend is en welke bij het opstarten laadt)
+  POST /api/world/default {name}          wereld die bij het opstarten laadt (settings.json)
   POST /api/world/load {name}            andere wereld laden (herstart sim en OpenAgbot)
   GET  /api/world                        scene in lokale meters
   GET  /api/world/terrain?cell=2         hoogteraster: header X-Terrain (json) + float32 little endian
@@ -31,6 +32,7 @@ from pydantic import BaseModel
 
 from openagbot_fieldsim.api import editor_api, farm_api, field_api, fleet_api, implements_api, points_api, queue_api
 from openagbot_fieldsim.api.scene import scene, terrain_bytes
+from openagbot_fieldsim import updater
 from openagbot_fieldsim.app import SimApp
 from openagbot_fieldsim.missions.ab import plan_ab, save_ab_line, start_command
 from openagbot_fieldsim.replay.ride_log import list_logs, load_log, waypoints_from_log
@@ -100,7 +102,17 @@ def create_app(sim_app: SimApp) -> FastAPI:
 
     @app.get("/api/worlds")
     def worlds():
-        return {"current": sim_app.settings.world, "worlds": sim_app.list_worlds()}
+        from openagbot_fieldsim.settings import default_world
+        return {"current": sim_app.settings.world, "default": default_world(sim_app.settings.home),
+                "worlds": sim_app.list_worlds()}
+
+    @app.post("/api/world/default")
+    def world_default(body: LoadWorld):
+        from openagbot_fieldsim.settings import set_default_world
+        if body.name not in {w["name"] for w in sim_app.list_worlds()}:
+            raise HTTPException(404, f"wereld '{body.name}' bestaat niet")
+        set_default_world(sim_app.settings.home, body.name)
+        return {"status": "ok", "default": body.name}
 
     @app.post("/api/world/load")
     def world_load(body: LoadWorld):
@@ -319,6 +331,7 @@ def create_app(sim_app: SimApp) -> FastAPI:
     implements_api.register(app, sim_app)
     fleet_api.register(app, sim_app)
     queue_api.register(app, sim_app)
+    updater.register(app, sim_app)
 
     @app.websocket("/ws")
     async def ws_state(ws: WebSocket):

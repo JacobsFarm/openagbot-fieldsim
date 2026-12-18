@@ -1,0 +1,119 @@
+# Bouwt OpenAgbot FieldSim als Windows-programma en zet het als release op GitHub, met automatische updates
+# via Velopack (zelfde aanpak als ai-detector).
+#
+#   git tag v0.2.0 && git push origin v0.2.0     -> tests, build, GitHub-release met Setup.exe + updatepakket
+#   Actions > release > Run workflow             -> alleen bouwen; bestanden staan dan bij de run (artifacts)
+#
+# Gebruikers installeren één keer de OpenAgbotFieldSim-...-Setup.exe uit de release. Daarna ziet de sim zelf (hoofdmenu) dat er een
+# nieuwe release is en werkt zich bij na een klik; geen nieuwe exe meer downloaden. Daarvoor kijkt de app naar
+# releases.win.json en de .nupkg in de GitHub-releases (openagbot_fieldsim/updater.py): die moeten er dus bij staan.
+# Versie = de tag zonder 'v', en moet steeds hoger zijn (SemVer: 0.2.0, 0.2.1, 1.0.0).
+#
+# De OpenAgbot-software komt uit de publieke repo JacobsFarm/Bruut_OpenAgbot (schone checkout, dus alleen wat daar
+# in git staat: geen eigen config.json, ritlogs of gewichten). De sim zelf komt ook uit een schone checkout: alles
+# wat .gitignore uitsluit (eigen werelden, ritlogs, settings.json, fleet.json) kan er niet in terechtkomen.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      agbot_ref:
+        description: "Branch/tag van Bruut_OpenAgbot om mee te leveren"
+        default: main
+
+permissions:
+  contents: write
+
+env:
+  PACK_ID: OpenAgbotFieldSim
+  VPK_VERSION: "1.2.161"          # gelijk aan velopack in pyproject.toml
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      AGBOT_DIR: ${{ github.workspace }}\agbot-src
+      FIELDSIM_AGBOT_DIR: ${{ github.workspace }}\agbot-src
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: OpenAgbot-software ophalen
+        uses: actions/checkout@v4
+        with:
+          repository: JacobsFarm/Bruut_OpenAgbot
+          ref: ${{ github.event.inputs.agbot_ref || 'main' }}
+          path: agbot-src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Versie bepalen
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
+          else { $v = "0.0.0-dev.${{ github.run_number }}" }
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "tag moet vX.Y.Z zijn, niet ${{ github.ref_name }}" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "versie: $v"
+
+      - name: Python-pakketten
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[app,dev]" pyinstaller
+
+      - name: Tests (zonder integratie)
+        run: python -m pytest -q -m "not integration"
+
+      - name: Bouwen (UI + PyInstaller + OpenAgbot)
+        run: python packaging/build_exe.py --with-agbot "${{ env.AGBOT_DIR }}"
+
+      - name: Velopack-pakket (Setup.exe + updatefeed)
+        shell: pwsh
+        run: |
+          dotnet tool install -g vpk --version $env:VPK_VERSION
+          vpk pack --packId $env:PACK_ID --packVersion "${{ steps.ver.outputs.version }}" `
+            --packDir dist\openagbot-fieldsim --mainExe openagbot-fieldsim.exe `
+            --packTitle "OpenAgbot FieldSim" --packAuthors "Bruut OpenAgbot" `
+            --delta None --outputDir dist\releases
+          Get-ChildItem dist\releases | Format-Table Name, Length
+
+      - name: Rooktest (exe start en reageert; na het inpakken, want hij schrijft settings.json naast de exe)
+        shell: pwsh
+        run: |
+          $exe = "dist\openagbot-fieldsim\openagbot-fieldsim.exe"
+          $p = Start-Process $exe -ArgumentList "--headless","--no-agbot","--port","8799" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
+            Start-Sleep 1
+            try { Invoke-WebRequest "http://127.0.0.1:8799/api/update" -UseBasicParsing -TimeoutSec 2 | Out-Null; $ok = $true } catch {}
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { Get-Content "$env:TEMP\openagbot-fieldsim-sim.log" -ErrorAction SilentlyContinue; throw "exe reageert niet op poort 8799" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openagbot-fieldsim-${{ steps.ver.outputs.version }}-windows
+          path: dist/releases/
+
+      - name: GitHub-release (met updatefeed)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          vpk upload github --outputDir dist\releases --repoUrl "https://github.com/${{ github.repository }}" `
+            --token "${{ secrets.GITHUB_TOKEN }}" --publish --merge `
+            --tag "${{ github.ref_name }}" --releaseName "OpenAgbot FieldSim ${{ steps.ver.outputs.version }}"

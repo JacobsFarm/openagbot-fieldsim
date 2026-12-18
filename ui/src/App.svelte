@@ -26,6 +26,7 @@
   let scene = $state.raw(null);
   let worlds = $state([]);
   let currentWorld = $state('');
+  let defaultWorld = $state('');           // laadt bij het opstarten (settings.json)
   let st = $state.raw(null);             // live toestand van de sim
   let ab = $state.raw(null);             // status van OpenAgbot
   let connected = $state(false);
@@ -201,7 +202,7 @@
   // Handmatig rijden met de pijltjes (via de echte API, dus met dodemansknop): zolang een toets vast zit
   // stuurt de UI 10x per seconde een commando, zoals de webinterface van de robot.
   async function refreshWorlds() {
-    try { const ws = await get('/api/worlds'); worlds = ws.worlds; currentWorld = ws.current; } catch { /* sim herstart */ }
+    try { const ws = await get('/api/worlds'); worlds = ws.worlds; currentWorld = ws.current; defaultWorld = ws.default; } catch { /* sim herstart */ }
   }
 
   function driveTick() {
@@ -298,6 +299,10 @@
     }
   }
 
+  async function setDefaultWorld(name) {
+    try { defaultWorld = (await post('/api/world/default', { name })).default; } catch { /* sim herstart */ }
+  }
+
   function toMainMenu() {
     if (!wasPaused) post('/api/sim/pause', { paused: false }).catch(() => {});
     paused = false; tab = ''; robotUi = null;
@@ -313,7 +318,7 @@
     w3d.onPoints = (p) => (points2d = p);
     try {
       const ws = await get('/api/worlds');
-      worlds = ws.worlds; currentWorld = ws.current;
+      worlds = ws.worlds; currentWorld = ws.current; defaultWorld = ws.default;
       await loadWorld();
     } catch (e) {
       loading = false;
@@ -394,7 +399,7 @@
 {#if !(map2d && screen === 'sim')}<div class="vignette"></div>{/if}
 
 {#if screen === 'menu'}
-  <MainMenu {worlds} current={currentWorld} {scene} sim={st} {loading} {settings} onSet={set} onStart={start}
+  <MainMenu {worlds} current={currentWorld} {defaultWorld} onDefault={setDefaultWorld} {scene} sim={st} {loading} {settings} onSet={set} onStart={start}
     onWorld={switchWorld} onEdit={() => (screen = 'editor')} />
 {:else if screen === 'editor'}
   <WorldEditor {worlds} onClose={() => { screen = 'menu'; refreshWorlds(); }} onSaved={() => { lastEventT = null; loadWorld(); }}
@@ -465,7 +470,7 @@
               onStarted={() => { w3d.clearTrail(); trailXY = []; setCam('volg'); }}
               onFocus={(f) => { w3d.focus(f.center[0], f.center[1], Math.sqrt(f.area_ha * 1e4) * 1.4); mapRef?.fitField(f.id); }} />
           {:else if tab === 'wereld'}
-            <WorldPanel {scene} {w3d} current={currentWorld} onSwitch={switchWorld} onRebuilt={loadWorld} />
+            <WorldPanel {scene} {w3d} current={currentWorld} {defaultWorld} onDefault={setDefaultWorld} onSwitch={switchWorld} onRebuilt={loadWorld} />
           {:else if tab === 'punten'}
             <PointsPanel {scene} {w3d} bind:placing reload={pointsVersion} />
           {:else if tab === 'werktuig'}

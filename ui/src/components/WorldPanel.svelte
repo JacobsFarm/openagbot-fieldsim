@@ -3,7 +3,7 @@
   import { onDestroy } from 'svelte';
   import { get, post } from '../lib/api.js';
 
-  let { scene, w3d, current, onSwitch, onRebuilt } = $props();
+  let { scene, w3d, current, defaultWorld = '', onDefault, onSwitch, onRebuilt } = $props();
   let worlds = $state([]);
   let name = $state('');
   let label = $state('');
@@ -54,6 +54,8 @@
   <div class="row item">
     <span class="grow"><b>{w.label}</b> <span class="muted small">{w.fields} velden · {w.buildings} gebouwen</span></span>
     {#if w.name === current}<span class="small muted">geopend</span>{:else}<button onclick={() => onSwitch(w.name)}>Open</button>{/if}
+    {#if w.name === defaultWorld}<span class="small muted" title="Laadt bij het opstarten">★ standaard</span>{:else}<button
+      title="Deze wereld laden bij het opstarten" onclick={() => onDefault?.(w.name)}>☆</button>{/if}
     {#if w.name !== 'example'}<button title="Percelen, vlakken, gebouwen en reliëf ophalen (PDOK, AHN, 3D BAG)"
       disabled={build?.running} onclick={() => startBuild(w.name)}>Bouw</button>{/if}
   </div>

@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-app = ["pywebview>=5.0"]
+app = ["pywebview>=5.0", "velopack==1.2.161"]   # velopack: zelfde versie als vpk in .github/workflows/release.yml
 dev = ["pytest>=8.0", "httpx>=0.27"]
 
 [project.scripts]
