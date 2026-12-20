@@ -27,6 +27,22 @@ def _r(pts, nd=3):
     return [[round(x, nd), round(y, nd)] for x, y in pts]
 
 
+def _lane_net(world) -> list[dict]:
+    """Rijpadnetwerk als samengevoegde vorm(en) voor de tekening: [{"outer": [[x, y]...], "holes": [[[x, y]...]]}]."""
+    try:
+        from openagbot_fieldsim.missions.lanes import lane_network
+        net = lane_network(world.passages)
+    except Exception:  # noqa: BLE001 - tekening, nooit de scène laten vallen
+        return []
+    out = []
+    for g in getattr(net, "geoms", [net]):
+        if g.is_empty or g.geom_type != "Polygon":
+            continue
+        g = g.simplify(0.03)
+        out.append({"outer": _r(g.exterior.coords[:-1]), "holes": [_r(h.coords[:-1]) for h in g.interiors]})
+    return out
+
+
 def _ditch_zone(world) -> dict:
     """Slootzone voor de tekening: de verboden strook langs sloot en water als ringen (lokale meters)."""
     try:
@@ -80,6 +96,7 @@ def scene(world, terrain, params) -> dict:
                    "half_base": round(d.half_base_m, 2), "mode": d.mode} for d in world.dikes],
         "no_go": [{"id": g.id, "name": g.name, "poly": _r(g.xy), "action": g.action} for g in world.no_go],
         "zones": [{"id": z.id, "name": z.name, "poly": _r(z.xy), "klass": z.klass} for z in world.zones],
+        "lane_net": _lane_net(world),
         "passages": [{"id": p.id, "name": p.name, "line": _r(p.xy), "width": p.width_m, "kind": p.kind,
                       "direction": p.direction, "confirm": p.confirm,
                       "bend_width": p.bend_width_m if p.kind == "rijpad" else None,

@@ -63,8 +63,9 @@ def lane_corridor(p, extra_m: float = 0.0):
         # rond einde van het rijpad (daar sluit hij op een veld of ander rijpad aan); ligt daar een stuk, dan met
         # de breedte van dat stuk
         parts.append(ln.interpolate(end).buffer(max(0.1, (q.width_m if q else p.width_m) / 2.0 + extra_m)))
-    narrow = unary_union([*parts, *(substring(ln, *q.span).buffer(max(0.1, q.width_m / 2.0 + extra_m),
-                                                                    cap_style="flat", join_style="round")
+    # stuk iets langer (1 mm) dan zijn span, zodat het naadloos op de vrije stukken aansluit (geen haarkier)
+    narrow = unary_union([*parts, *(substring(ln, max(0.0, q.span[0] - 1e-3), min(total, q.span[1] + 1e-3))
+                                    .buffer(max(0.1, q.width_m / 2.0 + extra_m), cap_style="flat", join_style="round")
                                     for q in secs)])
     wide = []
     for piece in bend_pieces(p):                            # bredere bochten, maar niet op een stuk
@@ -73,6 +74,34 @@ def lane_corridor(p, extra_m: float = 0.0):
             g = g.difference(substring(ln, *q.span).buffer(p.bend_width_m + 1.0, cap_style="flat"))
         wide.append(g)
     return unary_union([narrow, *wide]) if wide else narrow
+
+
+JOIN_FILLET_M = 2.0           # afronding van de binnenhoeken waar rijpaden op elkaar aansluiten (alleen tekening)
+
+
+def lane_network(passages, fillet_m: float = JOIN_FILLET_M):
+    """Alle rijpadzones samen als één vorm, voor de tekening: overlappende zones vallen samen en waar twee rijpaden
+    op elkaar aansluiten wordt de binnenhoek afgerond, zodat het netwerk als één baan in elkaar overloopt.
+
+    Alleen hoeken TUSSEN rijpaden worden afgerond: waar een rijpad zelf smaller wordt (een dam of hek) blijft de
+    trap staan, want daar is de zone echt smaller. Geeft een (Multi)Polygon of een lege Polygon."""
+    zones = [(p.id, lane_corridor(p)) for p in passages if is_lane(p) and len(p.xy) >= 2]
+    zones = [(i, z) for i, z in zones if not z.is_empty]
+    if not zones:
+        return Polygon()
+    net = unary_union([z for _, z in zones])
+    if len(zones) < 2 or fillet_m <= 0:
+        return net
+    closed = net.buffer(fillet_m, join_style="round").buffer(-fillet_m, join_style="round")
+    extra = closed.difference(net)
+    keep = []
+    for g in getattr(extra, "geoms", [extra]):
+        if g.is_empty or g.area < 0.01:
+            continue
+        near = g.buffer(0.05)
+        if sum(1 for _, z in zones if near.intersects(z)) >= 2:        # hoek tussen twee rijpaden
+            keep.append(g)
+    return unary_union([net, *(k.buffer(0.01) for k in keep)]) if keep else net    # 1 cm: sluit naadloos aan
 
 
 def section_at(p, s: float):

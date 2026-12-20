@@ -104,10 +104,12 @@ function geometry(pos, idx = null, extra = {}) {
 }
 
 // Driehoeken van een veelhoek (earcut), opgedeeld tot maxEdge; roept emit(x, y) per hoekpunt aan
-function triangulate(poly, maxEdge, emit) {
+function triangulate(poly, maxEdge, emit, holes = []) {
   const contour = poly.map(([x, y]) => new THREE.Vector2(x, y));
   if (contour.length < 3) return;
-  const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+  const rings = holes.filter((h) => h.length >= 3).map((h) => h.map(([x, y]) => new THREE.Vector2(x, y)));
+  const tris = THREE.ShapeUtils.triangulateShape(contour, rings);
+  const all = rings.length ? contour.concat(...rings) : contour;      // driehoeken tellen door over de gaten
   const max2 = maxEdge * maxEdge * 1.21;
   // Steeds de langste zijde halveren: ook een lange smalle driehoek (earcut maakt waaiers) geeft dan een aantal
   // driehoeken naar oppervlak, niet 4^n splinters. Een gedeelde zijde wordt aan beide kanten op dezelfde punten
@@ -133,17 +135,18 @@ function triangulate(poly, maxEdge, emit) {
     if (area > 0) { emit(bx, by); emit(cx, cy); } else { emit(cx, cy); emit(bx, by); }
   };
   for (const [i, j, k] of tris) {
-    push(contour[i].x, contour[i].y, contour[j].x, contour[j].y, contour[k].x, contour[k].y, 0);
+    push(all[i].x, all[i].y, all[j].x, all[j].y, all[k].x, all[k].y, 0);
   }
 }
 
 // Veelhoek als vlak dat het reliëf volgt (decal: zie materials.js). z = vaste hoogte (water).
-export function drapePolygon(poly, hf, material, { offset = 0.02, maxEdge = 3, order = ORDER.surface, z = null } = {}) {
+export function drapePolygon(poly, hf, material, { offset = 0.02, maxEdge = 3, order = ORDER.surface, z = null,
+  holes = [] } = {}) {
   const out = [], nor = [];
   triangulate(poly, maxEdge, (x, y) => {
     out.push(x, y, z ?? hf.at(x, y) + offset);
     if (z === null) hf.normal(x, y, nor, nor.length); else nor.push(0, 0, 1);
-  });
+  }, holes);
   const m = new THREE.Mesh(geometry(out, null, { normal: [nor, 3] }), material);
   m.receiveShadow = true;
   m.renderOrder = order;

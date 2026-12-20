@@ -242,3 +242,19 @@ def test_goto_departs_along_the_current_heading():
     g = p["graph"]
     west = g.regions[g.field_region("west")]
     assert west.ok.covers(LineString([(q[0], q[1]) for q in first.pts]))               # en blijft in het veld
+
+
+# ---------------------------------------------------------------------------------------------------- tekening
+def test_lane_network_merges_junctions_but_keeps_section_steps():
+    from openagbot_fieldsim.missions.lanes import lane_network
+    w = make_world()
+    a = lane(w, "a", [(-30, 0), (30, 0)], 4.0, sections=[section(w, "hek", (20, 0), (26, 0), width_m=2.0)])
+    b = lane(w, "b", [(0, 0), (0, 30)], 4.0)                 # T-aansluiting op a
+    w.passages = [a, b]
+    w.__post_init__()
+    net = lane_network(w.passages)
+    assert net.geom_type == "Polygon"                         # één vorm, niet twee losse zones
+    plain = lane_corridor(a).union(lane_corridor(b))
+    assert net.covers(Point(2.4, 2.4)) and not plain.covers(Point(2.4, 2.4))     # binnenhoek afgerond
+    assert not net.covers(Point(23, 1.5))                     # het hek blijft smaller: geen afronding op de trap
+    assert net.difference(plain).area < 5.0                   # alleen de hoekjes erbij

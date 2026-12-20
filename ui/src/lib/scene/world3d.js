@@ -240,13 +240,14 @@ export class World3D {
       m.raycast = () => {};
       return m;
     };
-    const area = (poly, c, alpha) => {
+    const area2 = (poly, holes, c, alpha) => {
       const mat = flatDecal(c).clone();
       mat.transparent = true; mat.opacity = alpha; mat.depthWrite = false;
-      const m = drapePolygon(poly, hf, mat, { order: ORDER.overlay, offset: 0.07 });
+      const m = drapePolygon(poly, hf, mat, { order: ORDER.overlay, offset: 0.07, holes });
       m.raycast = () => {};
       return m;
     };
+    const area = (poly, c, alpha) => area2(poly, [], c, alpha);
     const add = (o) => { if (o) g.add(o); };
     for (const z of scene.no_go ?? []) {
       const c = z.action === 'mijden' ? [1.0, 0.70, 0.24] : [1.0, 0.22, 0.18];
@@ -264,27 +265,43 @@ export class World3D {
       add(ribbon(h.poly, hf, h.passable ? [1.0, 0.84, 0.42] : [1.0, 0.42, 0.36], { closed: true, width: 0.2, px: 1.6,
         offset: 0.11, dash: h.passable ? 0.8 : 0, order: ORDER.overlay + 2 }));
     }
-    const crossing = (p) => {             // doorgang (los, of als stuk van een rijpad): groen vlak met paaltjes
+    const crossing = (p, onLane = false) => {   // doorgang (los, of als stuk van een rijpad): groen vlak met paaltjes
       const band = bufferLine(p.line, p.width / 2);
-      add(area(band, [0.72, 0.89, 0.29], 0.22));
-      add(ribbon(band, hf, [0.72, 0.89, 0.29], { closed: true, width: 0.18, px: 1.8, offset: 0.12, order: ORDER.overlay + 2 }));
-      for (const q of [band[0], band[band.length - 1], band[band.length / 2 - 1], band[band.length / 2]]) {
+      const c = [0.72, 0.89, 0.29], n = band.length;
+      add(area(band, c, 0.22));
+      if (onLane) {                          // op een rijpad: de zijkanten zijn al de rand van het netwerk,
+        for (const [a, b] of [[n - 1, 0], [n / 2 - 1, n / 2]]) {    // alleen de begin- en eindstreep erbij
+          if (band[a] && band[b]) add(ribbon([band[a], band[b]], hf, c, { width: 0.18, px: 1.8, offset: 0.13, order: ORDER.overlay + 3 }));
+        }
+      } else {
+        add(ribbon(band, hf, c, { closed: true, width: 0.18, px: 1.8, offset: 0.12, order: ORDER.overlay + 2 }));
+      }
+      for (const q of [band[0], band[n - 1], band[n / 2 - 1], band[n / 2]]) {
         if (q) g.add(post(q[0], q[1], 1.3, p.confirm ? 0xffb23e : 0xb9e34a));
       }
     };
+    const laneC = [0.25, 0.90, 0.85];
+    const net = scene.lane_net ?? null;      // alle rijpadzones samen als één vorm: kruisingen lopen in elkaar over
+    for (const piece of net ?? []) {
+      add(area2(piece.outer, piece.holes, laneC, 0.16));
+      for (const ring of [piece.outer, ...piece.holes]) {
+        add(ribbon(ring, hf, laneC, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
+      }
+    }
     for (const p of scene.passages ?? []) {
-      const band = bufferLine(p.line, p.width / 2);
-      if (p.kind === 'rijpad') {             // vaste rijlijn: de zone als vlak, de lijn zelf gestreept erin
-        const c = [0.25, 0.90, 0.85];
-        add(area(band, c, 0.16));
-        add(ribbon(band, hf, c, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
-        add(ribbon(p.line, hf, c, { width: 0.16, px: 1.8, offset: 0.13, dash: 1.2, order: ORDER.overlay + 3 }));
-        for (const piece of bendPieces(p.line, p.width, p.bend_width)) {     // bredere zone in de bochten
-          const wide = bufferLine(piece, p.bend_width / 2);
-          add(area(wide, c, 0.12));
-          add(ribbon(wide, hf, c, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
+      if (p.kind === 'rijpad') {             // vaste rijlijn: gestreept in de zone
+        if (!net) {                          // oude scène zonder netwerk: zone per rijpad
+          const band = bufferLine(p.line, p.width / 2);
+          add(area(band, laneC, 0.16));
+          add(ribbon(band, hf, laneC, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
+          for (const piece of bendPieces(p.line, p.width, p.bend_width)) {
+            const wide = bufferLine(piece, p.bend_width / 2);
+            add(area(wide, laneC, 0.12));
+            add(ribbon(wide, hf, laneC, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
+          }
         }
-        for (const q of p.sections ?? []) if (q.line.length >= 2) crossing(q);   // dam, hek, oversteek op de lijn
+        add(ribbon(p.line, hf, laneC, { width: 0.16, px: 1.8, offset: 0.13, dash: 1.2, order: ORDER.overlay + 3 }));
+        for (const q of p.sections ?? []) if (q.line.length >= 2) crossing(q, true);   // dam, hek, oversteek op de lijn
         continue;
       }
       crossing(p);

@@ -64,16 +64,25 @@ import { onMount } from 'svelte';
       ctx.beginPath(); ctx.arc(v.tx(n.x), v.ty(n.y), Math.max(2.5, n.radius * v.s), 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(255,178,62,0.45)'; ctx.fill(); ctx.strokeStyle = '#ffb23e'; ctx.lineWidth = 1; ctx.stroke();
     }
+    const net = scene.lane_net ?? null;                         // alle rijpadzones als één vorm
+    for (const piece of net ?? []) {
+      ctx.beginPath();
+      for (const ring of [piece.outer, ...piece.holes]) {
+        ring.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
+        ctx.closePath();
+      }
+      ctx.fillStyle = 'rgba(64,230,217,0.35)'; ctx.fill('evenodd');
+    }
     for (const p of scene.passages ?? []) {
       ctx.beginPath();
       p.line.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
       // rijpad (vaste rijlijn): de zone in blauwgroen met de lijn erin; een doorgang in het groen
       const lane = p.kind === 'rijpad';
       ctx.strokeStyle = lane ? '#40e6d9' : '#b9e34a'; ctx.lineWidth = Math.max(2, p.width * v.s);
-      ctx.globalAlpha = lane ? 0.35 : 0.7; ctx.stroke(); ctx.globalAlpha = 1;
+      if (!lane || !net) { ctx.globalAlpha = lane ? 0.35 : 0.7; ctx.stroke(); ctx.globalAlpha = 1; }
       if (lane) {
         ctx.lineWidth = 1; ctx.stroke();
-        for (const piece of bendPieces(p.line, p.width, p.bend_width)) {        // bredere zone in de bochten
+        if (!net) for (const piece of bendPieces(p.line, p.width, p.bend_width)) {        // bredere zone in de bochten
           ctx.beginPath();
           piece.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
           ctx.lineCap = 'round'; ctx.lineWidth = Math.max(2, p.bend_width * v.s); ctx.globalAlpha = 0.35; ctx.stroke();
