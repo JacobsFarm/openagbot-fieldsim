@@ -1,7 +1,7 @@
 <script>
   // Minikaart: bovenaanzicht in de kleuren van de 3D-wereld, banen genummerd, robot als pijl.
   // Met een missie zoomt hij in op dat veld; anders de hele wereld. Noorden boven.
-  import { bendPieces } from '../lib/lanebends.js';
+  import { bendPieces, SECTION_COLOR } from '../lib/lanebends.js';
 import { onMount } from 'svelte';
   import { color, css } from '../theme.js';
 
@@ -78,6 +78,11 @@ import { onMount } from 'svelte';
           piece.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
           ctx.lineCap = 'round'; ctx.lineWidth = Math.max(2, p.bend_width * v.s); ctx.globalAlpha = 0.35; ctx.stroke();
           ctx.globalAlpha = 1; ctx.lineCap = 'butt';
+        }
+        for (const q of p.sections ?? []) {                    // stukken: dam, hek, oversteek op het rijpad
+          ctx.beginPath();
+          q.line.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
+          ctx.strokeStyle = SECTION_COLOR[q.kind] ?? '#b58cff'; ctx.lineWidth = Math.max(2.5, q.width * v.s); ctx.stroke();
         }
       }
     }

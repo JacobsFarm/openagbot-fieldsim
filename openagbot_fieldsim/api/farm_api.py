@@ -1,6 +1,8 @@
 """API voor de hele boerderij: routegraaf, boerderijmissie en veiligheid.
 
   POST /api/farm/plan {fields?, settings, return_home, order}   hele-boerderij-missie plannen
+  POST /api/farm/goto {target, start, settings}   losse rit zonder werk: "veld:<id>", "startplek" of "punt:x,y"
+                                             (daarna rijden/naar de robot met dezelfde drive/push als hieronder)
   GET  /api/farm/mission                     laatst geplande boerderijmissie
   GET  /api/farm/veldmissie.json             missiebestand v2 (velden, doorgangen, transport, geofence)
   GET  /api/farm/waypoints.json              zelfde route als waypoints voor de huidige robotsoftware
@@ -26,7 +28,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from openagbot_fieldsim.agbot import robot_link
-from openagbot_fieldsim.missions.farm_route import FarmGraph, farm_view, plan_farm, suggest_passages, to_veldmissie_farm
+from openagbot_fieldsim.missions.farm_route import (FarmGraph, farm_view, plan_farm, plan_goto, suggest_passages,
+                                                     to_veldmissie_farm)
 from openagbot_fieldsim.missions.field_plan import PlanSettings, _poly_json, to_waypoints
 from openagbot_fieldsim.missions.safety import check_path, hazards
 
@@ -39,6 +42,12 @@ class FarmPlanBody(BaseModel):
     # Waar de route begint: "startplek" (van de wereld), "robot" (waar de sim-robot nu staat) of "vloot:<id>"
     # (waar die echte robot nu staat). Met rijpaden moet dat in een veld of binnen de zone van een rijpad zijn.
     start: str = "startplek"
+
+
+class GotoBody(BaseModel):
+    target: str                          # veld:<id> | startplek | punt:x,y (lokale meters)
+    start: str = "robot"                 # zelfde als bij plannen; standaard: waar de robot nu staat
+    settings: dict = {}
 
 
 class FarmDriveBody(BaseModel):
@@ -109,6 +118,18 @@ def register(app: FastAPI, sim_app) -> None:
             return w_frame().to_xy(tel.lat, tel.lon)
         return None
 
+    def start_heading(start: str):
+        """Kompaskoers van de robot waar de route begint (None = onbekend of de startplek)."""
+        try:
+            if start == "robot" and sim_app.sim is not None:
+                return float(sim_app.sim.vehicle.s.heading)
+            if start.startswith("vloot:"):
+                tel = sim_app.fleet.get(start[6:]).telemetry
+                return float(tel.heading) if tel is not None and tel.heading is not None and tel.heading_valid else None
+        except (KeyError, AttributeError, TypeError, ValueError):
+            return None
+        return None
+
     def w_frame():
         return world().frame
 
@@ -134,6 +155,24 @@ def register(app: FastAPI, sim_app) -> None:
             pass
         return view
 
+    @app.post("/api/farm/goto")
+    def goto(body: GotoBody):
+        w = world()
+        try:
+            s = PlanSettings.from_dict(body.settings)
+            vehicle = sim_app.sim.params if sim_app.sim is not None else None
+            p = plan_goto(w, body.target, s, vehicle, start_xy=start_xy(body.start),
+                          start_heading_deg=start_heading(body.start))
+        except (KeyError, ValueError, TypeError) as e:
+            raise HTTPException(400, str(e))
+        view = farm_view(p)
+        view["start"] = body.start
+        cache.update(plan=p, view=view, world=w, start=body.start)
+        return view
+
+    def mission_name(plan: dict) -> str:
+        return "rit" if plan.get("kind") == "rit" else "boerderij"
+
     @app.get("/api/farm/mission")
     def mission():
         return last()["view"]
@@ -155,7 +194,7 @@ def register(app: FastAPI, sim_app) -> None:
         c = last()
         refuse_unsafe(c["plan"], body.force)
         wps = to_waypoints(c["plan"], world())
-        name = "boerderij"
+        name = mission_name(c["plan"])
         try:
             sent = sim_app.send_to_agbot(name, None if body.force else to_veldmissie_farm(c["plan"], world()), wps)
         except Exception as e:
@@ -196,10 +235,11 @@ def register(app: FastAPI, sim_app) -> None:
         url = robot_url(body)
         wps = to_waypoints(c["plan"], world())
         try:
-            sent = robot_link.send(url, sim_app.kaart(), "boerderij", to_veldmissie_farm(c["plan"], world()), wps)
+            sent = robot_link.send(url, sim_app.kaart(), mission_name(c["plan"]), to_veldmissie_farm(c["plan"], world()),
+                                   wps)
         except Exception as e:
             raise HTTPException(502, f"robot op {url} niet bereikbaar of weigert: {e}")
-        return {"status": "ok", "sent": len(wps), "robot_has": sent.get("waypoints"), "mission": "boerderij",
+        return {"status": "ok", "sent": len(wps), "robot_has": sent.get("waypoints"), "mission": mission_name(c["plan"]),
                 "kaart": sent.get("kaart"), "old_software": sent["old_software"], "at": time.strftime("%H:%M:%S")}
 
     @app.get("/api/safety/kaart.json")

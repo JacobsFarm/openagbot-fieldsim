@@ -72,9 +72,10 @@ def safety_settings(world) -> dict:
     return {**DEFAULT_SAFETY, **((getattr(world, "farm_settings", None) or {}).get("safety") or {})}
 
 
-def hazards(world, date=None, mission_dike_mode: str | None = None) -> list[Hazard]:
-    """Alle gevaren van de wereld, met de doorgangen eruit gesneden. Per (datum, dijkmodus) onthouden."""
-    key = (str(date), mission_dike_mode)
+def hazards(world, date=None, mission_dike_mode: str | None = None, cut: bool = True) -> list[Hazard]:
+    """Alle gevaren van de wereld, met de doorgangen eruit gesneden (`cut=False`: zonder, zoals de kaart ze kent).
+    Per (datum, dijkmodus) onthouden."""
+    key = (str(date), mission_dike_mode, cut)
     cache = world.__dict__.setdefault("_hazard_cache", {})
     if key in cache:
         return cache[key]
@@ -127,8 +128,9 @@ def hazards(world, date=None, mission_dike_mode: str | None = None) -> list[Haza
             if not h.passable and len(h.xy) >= 3:
                 out.append(Hazard("gat", AVOID, poly(h.xy), f"{f.id}_gat{i}", h.name or f"gat in {f.name}"))
 
-    # Een rijpad is een vaste rijlijn, geen oversteek: het haalt geen gevaar weg (daar blijft een dam of hek voor nodig)
-    crossings = [p for p in world.passages if len(p.xy) >= 2 and p.kind != "rijpad"]
+    # Een rijpad is een vaste rijlijn, geen oversteek: het haalt zelf geen gevaar weg. Een STUK dam, hek, oversteek
+    # ... op dat rijpad wel (world.crossings), met de breedte van dat stuk.
+    crossings = [p for p in world.crossings() if len(p.xy) >= 2] if cut else []
     corridors = [passage_corridor(p) for p in crossings]
     if corridors:
         cut = unary_union(corridors)
@@ -301,7 +303,8 @@ def kaart_export(world, mission_dike_mode: str | None = None) -> dict:
                    if len(f.xy) >= 3],
         "doorgangen": [{"id": p.id, "naam": p.name, "soort": p.kind, "breedte_m": p.width_m,
                         "bevestigen": p.confirm, "lijn": _ll_ring(world, p.xy)}
-                       for p in world.passages if len(p.xy) >= 2],
+                       for p in (*world.passages, *(q for x in world.passages for q in x.section_passages()))
+                       if len(p.xy) >= 2],
     }
 
 

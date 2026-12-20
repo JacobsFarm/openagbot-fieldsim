@@ -8,8 +8,10 @@ Een rijpad is een doorgang van de soort `rijpad` (zelfde tekengereedschap: lijn,
   - rijpaden die elkaar kruisen of op elkaar eindigen vormen samen een netwerk; waar een rijpad een veld in
     loopt kan de robot erop en eraf.
 
-Anders dan een dam of hek haalt een rijpad GEEN gevaar weg: over een sloot, dijk of weg heen blijft een doorgang
-(dam, duiker, brug, oversteek) nodig, en het rijpad loopt daar dan overheen.
+Een rijpad zelf haalt GEEN gevaar weg. Over een sloot, dijk, hek of weg markeer je een STUK van het rijpad als dam,
+duiker, brug, hek, oversteek of oprit (`Passage.sections`): dat stuk is dan de doorgang, met zijn eigen (meestal
+smallere) zone, snelheid en eventueel eerst stoppen. Zo hoort alles bij één lijn en teken je niets over elkaar.
+Een stuk `streng` is alleen smaller/langzamer en haalt niets weg.
 
 Hier staat de meetkunde (zone, bochten afronden); het netwerk zelf bouwt `FarmGraph` in farm_route.py.
 """
@@ -31,14 +33,54 @@ def is_lane(passage) -> bool:
 
 
 def lane_corridor(p, extra_m: float = 0.0):
-    """Zone van een rijpad: de lijn met de halve breedte aan elke kant (ronde einden)."""
+    """Zone van een rijpad: de lijn met de halve breedte aan elke kant (ronde einden). Op een stuk (dam, hek, ...)
+    geldt de breedte van dat stuk, met rechte einden: daar is de zone dus echt smaller."""
     if len(p.xy) < 2:
         return Polygon()
     line = LineString([(q[0], q[1]) for q in p.xy])
-    zone = line.buffer(max(0.1, p.width_m / 2.0 + extra_m), cap_style="round", join_style="round")
-    wide = [piece.buffer(p.bend_width_m / 2.0 + extra_m, cap_style="round", join_style="round")
-            for piece in bend_pieces(p)]
-    return unary_union([zone, *wide]) if wide else zone
+    secs = p.section_passages() if hasattr(p, "section_passages") else []
+    if not secs:
+        zone = line.buffer(max(0.1, p.width_m / 2.0 + extra_m), cap_style="round", join_style="round")
+        wide = [piece.buffer(p.bend_width_m / 2.0 + extra_m, cap_style="round", join_style="round")
+                for piece in bend_pieces(p)]
+        return unary_union([zone, *wide]) if wide else zone
+    ln = LineString([(q[0], q[1]) for q in p.xy])         # booglengte zoals de stukken hem meten (niet ontdubbeld)
+    total = ln.length
+    free, at = [], 0.0
+    for q in secs:
+        if q.span[0] > at:
+            free.append((at, q.span[0]))
+        at = max(at, q.span[1])
+    if at < total:
+        free.append((at, total))
+    parts = []
+    for a, b in free:
+        piece = substring(ln, a, b)
+        g = piece.buffer(max(0.1, p.width_m / 2.0 + extra_m), cap_style="flat", join_style="round")
+        parts.append(g)
+    for end, q in ((0.0, secs[0] if secs[0].span[0] <= 1e-6 else None),
+                   (total, secs[-1] if secs[-1].span[1] >= total - 1e-6 else None)):
+        # rond einde van het rijpad (daar sluit hij op een veld of ander rijpad aan); ligt daar een stuk, dan met
+        # de breedte van dat stuk
+        parts.append(ln.interpolate(end).buffer(max(0.1, (q.width_m if q else p.width_m) / 2.0 + extra_m)))
+    narrow = unary_union([*parts, *(substring(ln, *q.span).buffer(max(0.1, q.width_m / 2.0 + extra_m),
+                                                                    cap_style="flat", join_style="round")
+                                    for q in secs)])
+    wide = []
+    for piece in bend_pieces(p):                            # bredere bochten, maar niet op een stuk
+        g = piece.buffer(p.bend_width_m / 2.0 + extra_m, cap_style="round", join_style="round")
+        for q in secs:
+            g = g.difference(substring(ln, *q.span).buffer(p.bend_width_m + 1.0, cap_style="flat"))
+        wide.append(g)
+    return unary_union([narrow, *wide]) if wide else narrow
+
+
+def section_at(p, s: float):
+    """Het stuk (dam, hek, ...) van rijpad p op booglengte s langs p.xy, of None."""
+    for q in (p.section_passages() if hasattr(p, "section_passages") else []):
+        if q.span[0] - 1e-6 <= s <= q.span[1] + 1e-6:
+            return q
+    return None
 
 
 def bend_reach(p) -> float:

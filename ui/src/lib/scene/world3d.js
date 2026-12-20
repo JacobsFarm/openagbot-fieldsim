@@ -264,6 +264,14 @@ export class World3D {
       add(ribbon(h.poly, hf, h.passable ? [1.0, 0.84, 0.42] : [1.0, 0.42, 0.36], { closed: true, width: 0.2, px: 1.6,
         offset: 0.11, dash: h.passable ? 0.8 : 0, order: ORDER.overlay + 2 }));
     }
+    const crossing = (p) => {             // doorgang (los, of als stuk van een rijpad): groen vlak met paaltjes
+      const band = bufferLine(p.line, p.width / 2);
+      add(area(band, [0.72, 0.89, 0.29], 0.22));
+      add(ribbon(band, hf, [0.72, 0.89, 0.29], { closed: true, width: 0.18, px: 1.8, offset: 0.12, order: ORDER.overlay + 2 }));
+      for (const q of [band[0], band[band.length - 1], band[band.length / 2 - 1], band[band.length / 2]]) {
+        if (q) g.add(post(q[0], q[1], 1.3, p.confirm ? 0xffb23e : 0xb9e34a));
+      }
+    };
     for (const p of scene.passages ?? []) {
       const band = bufferLine(p.line, p.width / 2);
       if (p.kind === 'rijpad') {             // vaste rijlijn: de zone als vlak, de lijn zelf gestreept erin
@@ -276,13 +284,10 @@ export class World3D {
           add(area(wide, c, 0.12));
           add(ribbon(wide, hf, c, { closed: true, width: 0.12, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 }));
         }
+        for (const q of p.sections ?? []) if (q.line.length >= 2) crossing(q);   // dam, hek, oversteek op de lijn
         continue;
       }
-      add(area(band, [0.72, 0.89, 0.29], 0.22));
-      add(ribbon(band, hf, [0.72, 0.89, 0.29], { closed: true, width: 0.18, px: 1.8, offset: 0.12, order: ORDER.overlay + 2 }));
-      for (const q of [band[0], band[band.length - 1], band[band.length / 2 - 1], band[band.length / 2]]) {
-        if (q) g.add(post(q[0], q[1], 1.3, p.confirm ? 0xffb23e : 0xb9e34a));
-      }
+      crossing(p);
     }
     for (const n of scene.nests ?? []) {
       const c = [1.0, 0.70, 0.24];

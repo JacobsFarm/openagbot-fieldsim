@@ -57,6 +57,9 @@ class PlanSettings:
     date: str | None = None                 # datum van de missie (jjjj-mm-dd) voor nesten in hun periode; None = vandaag
     dike_mode: str | None = None            # dijken: None = per dijk, of ontwijken | negeren | doorgang
     transport_speed_kmh: float = 3.0        # boerderijmissie: rijden tussen de velden
+    # Routekeuze onderweg: "verhard" = liefst verharding en erf, dwars door een veld alleen als het echt korter is;
+    # "kortst" = de kortste weg (zie missions/farm_route.py, SURFACE_COST)
+    route_pref: str = "verhard"
     border_min_m: float = 0.2               # altijd minstens zo ver binnen de BRP-lijn
     speed_kmh: float = 3.0                  # werksnelheid op de banen
     headland_speed_kmh: float | None = None  # rondjes; None = speed_kmh

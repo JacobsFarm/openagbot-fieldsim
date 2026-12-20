@@ -6,6 +6,7 @@ bewaart alleen de EIGEN aanpassingen in worlds/<naam>/farm.json (world/farm.py);
   GET  /api/editor/state                 alle lagen (bron + eigen), verborgen bronobjecten, instellingen, schema
   PUT  /api/editor/state                 bewaren (met back-up) en de wereld opnieuw laden
   POST /api/editor/op                    geometrie: split, merge, offset, simplify (verandert niets op schijf)
+  POST /api/editor/lane_sections         stukken voor een rijpad voorstellen: oversteken en losse doorgangen erop
   POST /api/editor/import                AgOpenGPS-map(pen), KML of GeoJSON -> objecten voor de editor (nog niet bewaard)
   POST /api/editor/import_world          hetzelfde, maar als NIEUWE wereld (tweede boerderij)
   GET  /api/editor/export?format=...     geojson (alles), kml, agopengps (zip met een map per veld)
@@ -30,7 +31,8 @@ from openagbot_fieldsim.geo import LocalFrame
 from openagbot_fieldsim.world import interchange as ix
 from openagbot_fieldsim.world.farm import (anchor_of, apply_farm, empty_farm, farm_settings, list_backups, load_farm,
                                            save_farm)
-from openagbot_fieldsim.world.model import DIKE_MODES, LAYERS, PASSAGE_KINDS, ZONE_CLASSES, ensure_ids
+from openagbot_fieldsim.world.model import (DIKE_MODES, LANE_SURFACES, LAYERS, PASSAGE_KINDS, SECTION_KINDS,
+                                           ZONE_CLASSES, ensure_ids)
 
 AERIAL = ("https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
           "&LAYERS=Actueel_orthoHR&STYLES=&CRS=EPSG:4326&FORMAT=image/jpeg&BBOX={bbox}&WIDTH={w}&HEIGHT={h}")
@@ -53,7 +55,10 @@ SCHEMA = {
         ["bend_width_m", "breedte in de bocht (m, alleen rijpad)", "number", None, None],
         ["direction", "richting", "select", "beide", ["beide", "heen", "terug"]],
         ["max_speed_kmh", "max. snelheid (km/h)", "number", 2.0, None],
-        ["confirm", "eerst stoppen en wachten op vrijgave", "bool", False, None]]},
+        ["confirm", "eerst stoppen en wachten op vrijgave", "bool", False, None],
+        ["surface", "ondergrond (alleen rijpad, voor de routekeuze)", "select", "auto", list(LANE_SURFACES)],
+        # stukken van een rijpad (dam, hek, oversteek, ...): eigen editor, niet in de gewone lijst
+        ["sections", "stukken", "sections", None, list(SECTION_KINDS)]]},
     "ditches": {"label": "Sloot", "plural": "Sloten", "geom": "line", "edit": True, "props": [
         ["name", "naam", "text", "", None], ["width_m", "breedte (m)", "number", 2.0, None],
         ["depth_m", "diepte (m)", "number", 0.8, None], ["water_depth_m", "waterdiepte (m)", "number", 0.3, None]]},
@@ -93,6 +98,13 @@ class OpBody(BaseModel):
     distance: float = 0.0
     tolerance: float = 0.1
     gap_m: float = 0.5
+
+
+class LaneBody(BaseModel):
+    pts: list[list[float]]               # rijlijn in lokale meters (zoals in de editor, ook onbewaard)
+    width_m: float = 4.0
+    sections: list[dict] = []            # stukken die er al zijn: {"from": [x, y], "to": [x, y]}
+    id: str | None = None
 
 
 class ImportBody(BaseModel):
@@ -190,6 +202,12 @@ def register(app: FastAPI, sim_app) -> None:
                          if k not in (key, "lat", "lon", "holes", "id", "roof") and not k.startswith("_")}}
         if obj.get("_replaces"):
             out["replaces"] = obj["_replaces"]
+        if layer == "passages" and obj.get("sections"):
+            out["props"]["sections"] = [
+                {**{k: v for k, v in sc.items() if k not in ("from", "to")},
+                 "from": [round(v, 3) for v in frame.to_xy(*sc["from"])],
+                 "to": [round(v, 3) for v in frame.to_xy(*sc["to"])]}
+                for sc in obj["sections"] if isinstance(sc, dict) and sc.get("from") and sc.get("to")]
         if layer == "fields":
             out["holes"] = [{"pts": [[round(v, 3) for v in frame.to_xy(p[0], p[1])] for p in h["polygon"]],
                              "passable": bool(h.get("passable")), "name": h.get("name", "")}
@@ -208,6 +226,32 @@ def register(app: FastAPI, sim_app) -> None:
                     raise ValueError(f"{obj.get('props', {}).get('name') or layer}: {k} moet een getal zijn")
         if obj.get("id"):
             d["id"] = obj["id"]
+        if layer == "passages":
+            d.pop("sections", None)
+            if d.get("kind") == "rijpad":
+                secs = []
+                for sc in (obj.get("props") or {}).get("sections") or []:
+                    try:
+                        a = [round(v, 9) for v in frame.to_latlon(float(sc["from"][0]), float(sc["from"][1]))]
+                        b = [round(v, 9) for v in frame.to_latlon(float(sc["to"][0]), float(sc["to"][1]))]
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+                    out = {"kind": sc.get("kind") if sc.get("kind") in SECTION_KINDS else "streng", "from": a, "to": b}
+                    for k in ("width_m", "max_speed_kmh"):
+                        if sc.get(k) not in (None, ""):
+                            try:
+                                out[k] = float(sc[k])
+                            except (TypeError, ValueError):
+                                raise ValueError(f"stuk op {d.get('name') or 'rijpad'}: {k} moet een getal zijn")
+                    if "confirm" in sc:
+                        out["confirm"] = bool(sc["confirm"])
+                    if sc.get("name"):
+                        out["name"] = str(sc["name"])
+                    secs.append(out)
+                if secs:
+                    d["sections"] = secs
+            if d.get("surface") == "auto" or d.get("kind") != "rijpad":
+                d.pop("surface", None)
         ll = [[round(v, 9) for v in frame.to_latlon(float(p[0]), float(p[1]))] for p in obj.get("pts", [])]
         if key == "point":
             if not ll:
@@ -350,6 +394,17 @@ def register(app: FastAPI, sim_app) -> None:
             raise HTTPException(400, str(e))
         sim_app.load(w.name)
         return state([f"back-up {body.name} teruggezet"])
+
+    @app.post("/api/editor/lane_sections")
+    def lane_sections(body: LaneBody):
+        """Voorstel: waar deze rijlijn een sloot, weg, hek of dijk kruist, en welke losse doorgangen erop liggen (die
+        worden dan een stuk van het rijpad). Niets wordt bewaard; de editor laat het zien en jij kiest."""
+        from openagbot_fieldsim.missions.farm_route import suggest_sections
+        try:
+            have = [(sc["from"], sc["to"]) for sc in body.sections if sc.get("from") and sc.get("to")]
+            return suggest_sections(world(), body.pts, body.width_m, have, body.id)
+        except (KeyError, TypeError, ValueError) as e:
+            raise HTTPException(400, str(e))
 
     # ------------------------------------------------------------------ geometrie
     @app.post("/api/editor/op")

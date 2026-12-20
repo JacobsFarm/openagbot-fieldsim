@@ -36,3 +36,52 @@ export function bendPieces(pts, width, bendWidth) {
     return out;
   });
 }
+
+// ---------------------------------------------------------------------------------------------------- stukken
+// Een stuk van een rijpad (dam, hek, brug, oversteek, ...) ligt OP de lijn: begin en eind worden op de lijn
+// geprojecteerd, net als in Passage.section_passages (openagbot_fieldsim/world/model.py).
+export const SECTION_COLOR = { dam: '#b9e34a', duiker: '#b9e34a', brug: '#b9e34a', hek: '#e3c84a', oversteek: '#ff9f26', weg: '#ff9f26',
+  oprit: '#c9a36a', streng: '#b58cff' };
+
+export function projectOnLine(pts, p) {
+  let best = { s: 0, d: Infinity, q: pts[0] }, acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], dx = b[0] - a[0], dy = b[1] - a[1], ll = dx * dx + dy * dy;
+    const t = ll < 1e-12 ? 0 : Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / ll));
+    const q = [a[0] + t * dx, a[1] + t * dy], d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (d < best.d) best = { s: acc + t * Math.sqrt(ll), d, q };
+    acc += Math.sqrt(ll);
+  }
+  return best;
+}
+
+export function lineSub(pts, s0, s1) {
+  const at = (s) => {
+    let acc = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const seg = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      if (seg > 0 && s <= acc + seg) {
+        const t = Math.max(0, (s - acc) / seg);
+        return [pts[i - 1][0] + t * (pts[i][0] - pts[i - 1][0]), pts[i - 1][1] + t * (pts[i][1] - pts[i - 1][1])];
+      }
+      acc += seg;
+    }
+    return pts[pts.length - 1];
+  };
+  const out = [at(s0)];
+  let acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    acc += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (acc > s0 + 1e-6 && acc < s1 - 1e-6) out.push(pts[i]);
+  }
+  out.push(at(s1));
+  return out;
+}
+
+// Punten van een stuk op de lijn (sc.from/sc.to in meters), of [] als het niet op de lijn past
+export function sectionLine(pts, sc) {
+  if (!pts || pts.length < 2 || !sc?.from || !sc?.to) return [];
+  let a = projectOnLine(pts, sc.from).s, b = projectOnLine(pts, sc.to).s;
+  if (b < a) [a, b] = [b, a];
+  return b - a < 0.2 ? [] : lineSub(pts, a, b);
+}

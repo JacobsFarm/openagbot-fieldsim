@@ -9,7 +9,7 @@ from openagbot_fieldsim.world.model import BRIDGING
 
 def _ditch_pieces(world, d) -> list:
     """Sloot voor de tekening, onderbroken bij een dam, duiker of brug (daar ligt geen water)."""
-    cors = [p for p in world.passages if p.kind in BRIDGING and len(p.xy) >= 2]
+    cors = [p for p in world.crossings() if p.kind in BRIDGING and len(p.xy) >= 2]
     if not cors or len(d.xy) < 2:
         return [d.xy]
     try:
@@ -82,7 +82,11 @@ def scene(world, terrain, params) -> dict:
         "zones": [{"id": z.id, "name": z.name, "poly": _r(z.xy), "klass": z.klass} for z in world.zones],
         "passages": [{"id": p.id, "name": p.name, "line": _r(p.xy), "width": p.width_m, "kind": p.kind,
                       "direction": p.direction, "confirm": p.confirm,
-                      "bend_width": p.bend_width_m if p.kind == "rijpad" else None} for p in world.passages],
+                      "bend_width": p.bend_width_m if p.kind == "rijpad" else None,
+                      # stukken van een rijpad (dam, hek, oversteek, ...): tekenen als doorgang op de lijn
+                      "sections": [{"id": q.id, "name": q.name, "kind": q.kind, "line": _r(q.xy), "width": q.width_m,
+                                    "confirm": q.confirm} for q in p.section_passages()]}
+                     for p in world.passages],
         "nests": [{"id": n.id, "name": n.name, "x": round(n.xy[0], 2), "y": round(n.xy[1], 2), "radius": n.radius_m,
                    "start": n.start, "end": n.end, "active": n.active()} for n in world.nests],
         "markers": [{"id": m.id, "name": m.name, "kind": m.kind, "x": round(m.xy[0], 2), "y": round(m.xy[1], 2),

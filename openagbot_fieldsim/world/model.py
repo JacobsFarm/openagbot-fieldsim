@@ -241,6 +241,46 @@ class Zone:
 
 # `rijpad` is geen oversteek maar een vaste rijlijn met een zone eromheen (missions/lanes.py)
 PASSAGE_KINDS = ("dam", "duiker", "brug", "hek", "oversteek", "oprit", "rijpad")
+# Soorten STUK op een rijpad: een deel van de lijn met strengere regels (smaller, langzamer, eerst stoppen). Een stuk
+# dam/duiker/brug/hek/oversteek/oprit/weg werkt als doorgang: daar mag de lijn over de sloot, het hek, de weg of de
+# dijk. `weg` = een stuk LANGS de openbare weg (rijbaan); `oversteek` = dwars over de weg. Beide standaard eerst stoppen.
+SECTION_KINDS = ("dam", "duiker", "brug", "hek", "oversteek", "weg", "oprit", "streng")
+# Ondergrond van een rijpad voor de routekeuze: auto = uit de kaart
+LANE_SURFACES = ("auto", "verhard", "onverhard", "veld")
+
+
+def _proj(line: list[Point], q) -> tuple[float, float]:
+    """(afstand langs de lijn van het dichtstbijzijnde punt, afstand tot de lijn) voor punt q."""
+    best, acc = (0.0, math.inf), 0.0
+    for a, b in zip(line, line[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        ll = dx * dx + dy * dy
+        t = 0.0 if ll < 1e-12 else max(0.0, min(1.0, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / ll))
+        d = math.hypot(a[0] + t * dx - q[0], a[1] + t * dy - q[1])
+        if d < best[1]:
+            best = (acc + t * math.sqrt(ll), d)
+        acc += math.sqrt(ll)
+    return best
+
+
+def _sub(line: list[Point], s0: float, s1: float) -> list[Point]:
+    """Stuk van de lijn tussen booglengte s0 en s1 (s0 < s1)."""
+    def at(s):
+        acc = 0.0
+        for a, b in zip(line, line[1:]):
+            seg = math.hypot(b[0] - a[0], b[1] - a[1])
+            if seg > 0 and s <= acc + seg:
+                t = max(0.0, (s - acc) / seg)
+                return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            acc += seg
+        return tuple(line[-1])
+    out, acc = [at(s0)], 0.0
+    for a, b in zip(line, line[1:]):
+        acc += math.hypot(b[0] - a[0], b[1] - a[1])
+        if s0 + 1e-6 < acc < s1 - 1e-6:
+            out.append((b[0], b[1]))
+    out.append(at(s1))
+    return out
 
 
 @dataclass
@@ -263,6 +303,13 @@ class Passage:
     # Alleen rijpad: breedte van de zone in de bochten en aan de einden (None = overal `width_m`). Zo blijft het
     # pad op de rechte stukken smal en is er in de bocht ruimte voor de draaicirkel (missions/lanes.py).
     bend_width_m: float | None = None
+    # Alleen rijpad: stukken van de lijn met eigen, strengere regels. Zo ligt een dam, hek of oversteek IN het
+    # rijpad in plaats van als losse doorgang eroverheen: [{"kind", "from": [lat, lon], "to": [lat, lon],
+    # "width_m"?, "max_speed_kmh"?, "confirm"?, "name"?}]. Begin en eind worden op de lijn geprojecteerd, dus het
+    # stuk blijft op zijn plek als je de lijn verderop aanpast.
+    sections: list[dict] = field(default_factory=list)
+    # Alleen rijpad: ondergrond voor de routekeuze (auto = uit de kaart: verharding, kavelpad, gras, veld)
+    surface: str = "auto"
 
     def to_dict(self):
         d = {"id": self.id, "name": self.name, "kind": self.kind, "line": _round_ll(self.line),
@@ -270,7 +317,50 @@ class Passage:
              "confirm": self.confirm}
         if self.bend_width_m:
             d["bend_width_m"] = self.bend_width_m
+        if self.sections:
+            d["sections"] = [dict(sc) for sc in self.sections]
+        if self.surface and self.surface != "auto":
+            d["surface"] = self.surface
         return d
+
+    def section_passages(self) -> list["Passage"]:
+        """De stukken van dit rijpad als losse doorgangen (id "<rijpad>@<n>"), in volgorde langs de lijn. Elk heeft
+        `span` = (s0, s1): booglengte langs `xy`. Stukken die elkaar overlappen worden ingekort."""
+        if self.kind != "rijpad" or not self.sections or len(self.xy) < 2:
+            return []
+        frame = getattr(self, "_frame", None)
+        if frame is None:
+            return []
+        out = []
+        for n, sc in enumerate(self.sections):
+            try:
+                a = _proj(self.xy, frame.to_xy(*sc["from"]))[0]
+                b = _proj(self.xy, frame.to_xy(*sc["to"]))[0]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if b < a:
+                a, b = b, a
+            if b - a < 0.2:
+                continue
+            kind = sc.get("kind") if sc.get("kind") in SECTION_KINDS else "streng"
+            width = float(sc.get("width_m") or self.width_m)
+            speed = float(sc.get("max_speed_kmh") or self.max_speed_kmh)
+            out.append([a, b, n, kind, width, speed, bool(sc.get("confirm", kind in ("oversteek", "weg")) or self.confirm),
+                        sc.get("name") or ""])
+        out.sort()
+        res = []
+        for i, (a, b, n, kind, width, speed, confirm, name) in enumerate(out):
+            if res and a < res[-1].span[1]:
+                a = res[-1].span[1]
+            if b - a < 0.2:
+                continue
+            p = Passage(self.line, width, kind, self.direction, speed, confirm, f"{self.id}@{n}",
+                        name or f"{kind} op {self.name or self.id}", self.source)
+            p.xy = _sub(self.xy, a, b)
+            p.span = (a, b)
+            p.lane = self.id
+            res.append(p)
+        return res
 
 
 @dataclass
@@ -402,6 +492,8 @@ class World:
             g.xy = ccw([self.frame.to_xy(*p) for p in g.polygon])
         for g in (*self.dikes, *self.passages):
             g.xy = [self.frame.to_xy(*p) for p in g.line]
+        for p in self.passages:
+            p._frame = self.frame
         for g in (*self.nests, *self.markers):
             g.xy = self.frame.to_xy(g.lat, g.lon)
         for b in self.buildings:
@@ -413,6 +505,17 @@ class World:
         for f in self.fences:
             f.xy = [self.frame.to_xy(*p) for p in f.line]
         self.link_start_points()
+
+    def crossings(self) -> list[Passage]:
+        """Alles wat als doorgang telt (een sloot dicht, een dijk of hek open): de losse doorgangen en de stukken
+        dam/duiker/brug/hek/oversteek/oprit op een rijpad. Een rijpad zelf hoort er niet bij."""
+        out = []
+        for p in self.passages:
+            if p.kind == "rijpad":
+                out += [q for q in p.section_passages() if q.kind != "streng"]
+            else:
+                out.append(p)
+        return out
 
     def link_start_points(self) -> None:
         """Startpunten in meters, elk met een id, en gekoppeld aan een veld dat bestaat: is het veld-id na een
@@ -473,7 +576,7 @@ class World:
         return hit if hit is not None else self._surface_at_slow(x, y)
 
     def _surface_at_slow(self, x: float, y: float) -> str:
-        for p in self.passages:
+        for p in self.crossings():
             if p.kind in BRIDGING and _near_line(x, y, p.xy, p.width_m / 2.0):
                 return "track"
         for d in self.ditches:
@@ -578,7 +681,9 @@ class World:
             passages=[Passage(ring(x["line"]), float(x.get("width_m", 4.0)), x.get("kind", "dam"),
                               x.get("direction", "beide"), float(x.get("max_speed_kmh", 2.0)),
                               bool(x.get("confirm", x.get("kind") == "oversteek")), x["id"], x.get("name", ""),
-                              src(x), bend_width_m=float(x["bend_width_m"]) if x.get("bend_width_m") else None)
+                              src(x), bend_width_m=float(x["bend_width_m"]) if x.get("bend_width_m") else None,
+                              sections=[dict(sc) for sc in x.get("sections") or [] if isinstance(sc, dict)],
+                              surface=x.get("surface") if x.get("surface") in LANE_SURFACES else "auto")
                       for x in d.get("passages", [])],
             nests=[Nest(x["lat"], x["lon"], float(x.get("radius_m", 5.0)), x.get("start", "03-15"),
                         x.get("end", "08-15"), x["id"], x.get("name", ""), src(x)) for x in d.get("nests", [])],
@@ -705,7 +810,7 @@ class SurfaceGrid:
                 nx_, ny_ = -dy / ll * r, dx / ll * r
                 paint([(a[0] + nx_, a[1] + ny_), (b[0] + nx_, b[1] + ny_), (b[0] - nx_, b[1] - ny_),
                        (a[0] - nx_, a[1] - ny_)], code["water"])
-        for p in world.passages:          # dam, duiker of brug: daar is de sloot dicht
+        for p in world.crossings():       # dam, duiker of brug (ook als stuk van een rijpad): de sloot is dicht
             if p.kind not in BRIDGING:
                 continue
             r = p.width_m / 2.0

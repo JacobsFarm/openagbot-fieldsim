@@ -2,7 +2,7 @@
   // Plattegrond: schermvullend, vlak 2D-bovenaanzicht met alleen lijnen. Perceelgrenzen, veldnamen, missie, spoor
   // en robot; geen texturen, schaduw of luchtfoto. Slepen = schuiven, wiel = zoomen, klik = veld kiezen,
   // dubbelklik = hetzelfde als in 3D (veld openen, robot neerzetten of punt zetten). Noorden boven.
-  import { bendPieces } from '../lib/lanebends.js';
+  import { bendPieces, SECTION_COLOR } from '../lib/lanebends.js';
 import { onMount } from 'svelte';
 
   let { scene = null, robot = null, others = [], center = null, mission = null, trail = [], doneSwaths = [], current = null, selected = null,
@@ -123,6 +123,11 @@ import { onMount } from 'svelte';
           }
           line(ctx, p.line);
           ctx.strokeStyle = 'rgba(64,230,217,0.95)'; ctx.lineWidth = 1.4; ctx.setLineDash([8, 5]); ctx.stroke(); ctx.setLineDash([]);
+          for (const q of p.sections ?? []) {                  // stukken: dam, hek, oversteek op het rijpad
+            const col = SECTION_COLOR[q.kind] ?? '#b58cff';
+            line(ctx, q.line); ctx.strokeStyle = col + '99'; ctx.lineWidth = Math.max(3, q.width * s); ctx.stroke();
+            line(ctx, q.line); ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.stroke();
+          }
         }
       }
     }

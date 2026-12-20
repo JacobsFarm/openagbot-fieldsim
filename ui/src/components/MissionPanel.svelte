@@ -17,7 +17,7 @@
     overlap: 0.15, maxOverlap: 100, order: 'eerst', direction: 'rechts', autoHeading: true, heading: 0,
     pattern: 'auto', turnSpeed: 2.0, straight: true, straightM: 1.0,
     water: 1.0, road: 1.0, fence: 0.6, building: 1.5, dikeMode: '',
-    transport: 3.0, transportWidth: 1.2,
+    transport: 3.0, transportWidth: 1.2, routePref: 'verhard',
     abHeadland: 8.0, abSkip: 1,
   };
   let advanced = $state(!!stored.advanced);
@@ -31,6 +31,10 @@
   let returnHome = $state(true);
   let startId = $state('');                                    // één veld: startpunt ('' = dichtst bij de robot)
   let robotUrl = $state(localStorage.getItem('fieldsim.robotUrl') ?? 'http://192.168.4.1:8000');
+  let gotoTarget = $state('');                                 // losse rit: veld:<id> | startplek
+  let gotoFrom = $state('robot');                              // waar de rit begint: robot | startplek | vloot:<id>
+  let ritMsg = $state.raw(null);                               // melding bij "Rijd naar": { text, bad }
+  function sayRit(t, bad = false) { say(t, bad); ritMsg = t ? { text: t, bad } : null; }
 
   let busy = $state(false);
   let msg = $state('');
@@ -169,13 +173,14 @@
       headland_rounds: s.rounds, headland_order: s.order, round_direction: s.direction,
       swath_heading_deg: s.autoHeading ? null : s.heading, order: s.pattern,
       speed_kmh: s.speed, turn_speed_kmh: s.turnSpeed, transport_speed_kmh: s.transport, transport_width_m: s.transportWidth,
+      route_pref: s.routePref,
       clearance: { water: s.water, weg: s.road, hek: s.fence, gebouw: s.building }, date, dike_mode: s.dikeMode || null,
       headland_straight: s.straight, headland_straighten_m: s.straightM,
     };
   }
   // Alles wat de route verandert; anders dan bij het plannen = opnieuw plannen voor het rijden
   const currentKey = $derived(JSON.stringify([target, queue, apiSettings(), optimize, startFrom, returnHome, startId]));
-  const stale = $derived(!!plan && planKey !== currentKey);
+  const stale = $derived(!!plan && planKind !== 'rit' && planKey !== currentKey);
 
   async function doPlan() {
     if (!queue.length) return false;
@@ -204,8 +209,37 @@
     }
   }
 
+  // ------------------------------------------------------------------ losse rit: rijd naar een veld of terug
+  async function planRit() {
+    if (!gotoTarget) return false;
+    busy = true; sayRit('route plannen...');
+    try {
+      const p = await post('/api/farm/goto', { target: gotoTarget, start: gotoFrom, settings: apiSettings() });
+      plan = p; planKind = 'rit'; onPlan?.(p); planKey = '';
+      sayRit(`naar ${p.goto.name}: ${(p.stats.length_m / 1000).toFixed(2)} km, ${fmtMin(p.stats.time_min)}`);
+      busy = false;
+      return true;
+    } catch (e) {
+      sayRit(errorText(e), true); resetPlan();
+      busy = false;
+      return false;
+    }
+  }
+
+  async function driveRit() {
+    if (!(await planRit())) return;
+    if (plan.safety?.ok === false) { sayRit('de route raakt een gevaar (rood op de kaart); de sim rijdt hem niet', true); return; }
+    busy = true; sayRit('starten...');
+    try {
+      const r = await post('/api/farm/drive', { mode: driveMode });
+      sayRit(`rijdt naar ${plan.goto.name} (${(plan.stats.length_m / 1000).toFixed(2)} km)`);
+      onStarted?.(r);
+    } catch (e) { sayRit(errorText(e), true); }
+    busy = false;
+  }
+
   async function drive(force = false) {
-    if ((!plan || stale) && !(await doPlan())) return;
+    if ((!plan || stale || planKind === 'rit') && !(await doPlan())) return;
     busy = true; say('starten...');
     try {
       let r;
@@ -238,7 +272,7 @@
     try { localStorage.setItem('fieldsim.robotUrl', robotUrl); } catch {}
     busy = true; say(`naar ${robotUrl}...`);
     try {
-      const r = planKind === 'boerderij' ? await post('/api/farm/push', { robot_url: robotUrl })
+      const r = planKind === 'boerderij' || planKind === 'rit' ? await post('/api/farm/push', { robot_url: robotUrl })
         : await post('/api/fieldmission/push', { field: queue[0], robot_url: robotUrl });
       say(r.old_software ? `${r.sent} waypoints naar de robot (${r.at}). De software daar kent nog geen missies en kaart: werk OpenAgbot bij.`
         : `kaart en missie '${r.mission}' staan op de robot (${r.at}); starten doe je daar, tabblad Veldmissie`);
@@ -251,7 +285,7 @@
     catch (e) { say(errorText(e), true); }
   }
 
-  const files = $derived(planKind === 'boerderij' ? '/api/farm' : `/api/fieldmission/${queue[0]}`);
+  const files = $derived(planKind === 'boerderij' || planKind === 'rit' ? '/api/farm' : `/api/fieldmission/${queue[0]}`);
   const kindLabel = { water: 'sloot', weg: 'weg', verhard: 'erf/pad', hek: 'hek', gebouw: 'gebouw', boom: 'boom',
     perceel: 'buurperceel', open: 'open', dijk: 'dijk', verboden: 'verboden gebied', nest: 'nest', gat: 'gat', marker: 'marker' };
   const lanes = $derived((plan?.graph?.passages ?? []).filter((p) => p.kind === 'rijpad'));
@@ -276,6 +310,37 @@
 
 <div class="layout" class:wide>
   <div class="col">
+    <!-- Losse rit: van de schuur naar een veld, tussen missies, of terug -->
+    {#if effKind !== 'ab'}
+      <section>
+        <div class="head"><span class="h">Rijd naar</span><span class="muted small">zonder werk, over rijpaden en doorgangen</span></div>
+        <div class="row">
+          <select class="grow" bind:value={gotoTarget} title="Waar de robot heen moet">
+            <option value="">kies een veld...</option>
+            <option value="startplek">terug naar de startplek (schuur)</option>
+            {#each fields as f}<option value="veld:{f.id}">{f.name}</option>{/each}
+          </select>
+        </div>
+        <div class="gogrid">
+          <select bind:value={gotoFrom} title="Waar de rit begint">
+            <option value="robot">vanaf de sim-robot</option>
+            <option value="startplek">vanaf de startplek</option>
+            {#each fleet as r}<option value="vloot:{r.id}">vanaf {r.name} (echte robot)</option>{/each}
+          </select>
+          <select bind:value={s.routePref} title="Routekeuze">
+            <option value="verhard">liefst verhard</option><option value="kortst">kortste weg</option>
+          </select>
+        </div>
+        <div class="row">
+          <button onclick={planRit} disabled={!gotoTarget || busy} title="Route uitrekenen en op de kaart tekenen">Plan rit</button>
+          <button class="primary grow" onclick={driveRit} disabled={!gotoTarget || busy}><Icon name="play" size={15} />Rijd erheen</button>
+        </div>
+        {#if ritMsg}<div class="msg small" class:badc={ritMsg.bad}>{ritMsg.text}</div>{/if}
+        <div class="tiny muted">Volgt de rijpaden strikt; buiten de zone (smaller op een dam of hek) stopt hij. Een veld
+          dwars over alleen als er geen betere weg is.</div>
+      </section>
+    {/if}
+
     <!-- Wachtrij -->
     <section>
       <div class="head">
@@ -467,6 +532,8 @@
             <label>transport (km/h)<input type="number" min="1.4" max="5.6" step="0.1" bind:value={s.transport} /></label>
             <label title="Breedte van de machine onderweg: rijpaden en doorgangen moeten breder zijn">transportbreedte (m)
               <input type="number" min="0.5" max="12" step="0.1" bind:value={s.transportWidth} /></label>
+            <label title="liefst verhard: verharding en erf voorop, dwars door een veld alleen als het echt korter is">routekeuze
+              <select bind:value={s.routePref}><option value="verhard">liefst verhard</option><option value="kortst">kortste weg</option></select></label>
           </div>
           <label class="block">route begint
             <select bind:value={startFrom}>
@@ -501,10 +568,16 @@
     {#if plan && planKind !== 'ab'}
       <section>
         <div class="head"><span class="h">Resultaat</span></div>
+        {#if planKind === 'rit'}<div class="small">Rit naar <b>{plan.goto.name}</b></div>{/if}
         <div class="kpis num">
-          <div><b>{fmtMin(stats.time_min)}</b><span>{(stats.length_m / 1000).toFixed(1)} km</span></div>
-          <div><b>{(stats.worked_m2 / 1e4).toFixed(2)} ha</b><span>bewerkt</span></div>
-          <div><b>{stats.efficiency_pct}%</b><span>werkend</span></div>
+          <div><b>{fmtMin(stats.time_min)}</b><span>{(stats.length_m / 1000).toFixed(planKind === 'rit' ? 2 : 1)} km</span></div>
+          {#if planKind === 'rit'}
+            <div><b>{plan.segments.filter((x) => x.type === 'doorgang' && x.meta?.soort !== 'rijpad').length}</b><span>dam/hek/oversteek</span></div>
+            <div><b>{plan.segments.filter((x) => x.type === 'transport').length}</b><span>door veld/erf</span></div>
+          {:else}
+            <div><b>{(stats.worked_m2 / 1e4).toFixed(2)} ha</b><span>bewerkt</span></div>
+            <div><b>{stats.efficiency_pct}%</b><span>werkend</span></div>
+          {/if}
           <div class:bad={!safetyOk} class:good={safetyOk}><b>{safetyOk ? 'Veilig' : 'Let op'}</b><span>controle</span></div>
         </div>
         {#if !safetyOk}
@@ -525,6 +598,12 @@
           {/if}
         {/if}
 
+        {#if planKind === 'rit'}
+          <ol class="order small">
+            {#each plan.segments as sg}<li>{sg.label}{#if sg.meta?.gebied} <span class="muted">· door {sg.meta.gebied}</span>{/if}
+              <span class="muted">· {sg.speed_kmh} km/h{#if sg.meta?.breedte_m} · zone {sg.meta.breedte_m} m{/if}{#if sg.meta?.bevestigen} · eerst stoppen{/if}</span></li>{/each}
+          </ol>
+        {/if}
         {#if advanced}
           <div class="stats small">
             {#if planKind === 'veld'}
@@ -585,6 +664,8 @@
 </div>
 
 <style>
+  .gogrid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin: 6px 0; }
+  .gogrid select { min-width: 0; width: 100%; }
   .top { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
   .slider { position: relative; display: grid; grid-template-columns: 1fr 1fr; flex: 1; max-width: 300px; padding: 3px;
     border-radius: 18px; background: var(--well); border: 1px solid var(--line); }

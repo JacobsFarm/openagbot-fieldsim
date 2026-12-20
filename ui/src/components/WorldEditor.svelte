@@ -2,8 +2,8 @@
   // Wereld bewerken: bovenaanzicht van de gekozen wereld, noorden boven, alles in lokale meters.
   // Wat je tekent of wijzigt komt in farm.json (eigen aanpassingen); de kaartdata in world.json blijft de bron,
   // zodat "Bouw" opnieuw kan draaien zonder dat je werk verdwijnt.
-  import { bendPieces } from '../lib/lanebends.js';
-import { onMount } from 'svelte';
+  import { bendPieces, projectOnLine, SECTION_COLOR, sectionLine } from '../lib/lanebends.js';
+  import { onMount } from 'svelte';
   import { loadAerialTiles } from '../lib/aerial.js';
   import { get, post, put } from '../lib/api.js';
   import { approxLatLon, bounds, dist, fmtArea, fmtLen, hitTest, lineLength, nearestOnSegment, newId, ORDER, polyArea,
@@ -19,7 +19,8 @@ import { onMount } from 'svelte';
   let hidden = $state.raw([]);           // verborgen bronobjecten [{layer, id, anchor?}]
   let settings = $state({});
   let layerUi = $state({});              // laag -> { visible, locked }
-  let tool = $state('select');           // select | draw | hole | split | measure
+  let tool = $state('select');           // select | draw | hole | split | measure | section
+  let sectionKind = $state('dam');       // soort stuk dat je op een rijpad aanwijst
   let drawLayer = $state('fields');
   let sel = $state.raw([]);              // sleutels van gekozen objecten
   let selVertex = $state.raw(null);      // { k, hole, i }
@@ -186,6 +187,69 @@ import { onMount } from 'svelte';
   }
 
   function unhide(h) { commit(objs, hidden.filter((x) => x !== h)); }
+
+  // ------------------------------------------------------------------ stukken van een rijpad (dam, hek, oversteek)
+  const sectionKinds = $derived(st?.schema?.passages?.props?.find((p) => p[0] === 'sections')?.[4] ?? ['dam', 'hek', 'oversteek', 'streng']);
+  const isLane = (o) => o?.layer === 'passages' && o.props.kind === 'rijpad';
+
+  function setSections(o, sections) { commit(replaceObj(o, touch(o, { props: { ...o.props, sections } }))); }
+
+  function setSection(o, i, patch) {
+    setSections(o, (o.props.sections ?? []).map((sc, j) => (j === i ? { ...sc, ...patch } : sc)));
+  }
+
+  function sectionLen(o, sc) { return lineLength(sectionLine(o.pts, sc)); }
+
+  // Overneemt de voorstellen van de server: nieuwe stukken op het rijpad, losse doorgangen die erop lagen weg
+  function absorbInto(list, hid, o, r) {
+    const lane = list.find((x) => x === o) ?? o;
+    const next = touch(lane, { props: { ...lane.props, sections: [...(lane.props.sections ?? []), ...r.sections] } });
+    let out = list.map((x) => (x === lane ? next : x));
+    const gone = out.filter((x) => x.layer === 'passages' && x !== next && r.absorb.includes(x.id));
+    for (const g of gone) if (g.source !== 'eigen') hid = [...hid, { layer: g.layer, id: g.id }];
+    out = out.filter((x) => !gone.includes(x));
+    return { list: out, hid, lane: next, n: r.sections.length, absorbed: gone.map((g) => g.props.name || g.id) };
+  }
+
+  async function findSections(o) {
+    busy = 'oversteken zoeken...';
+    try {
+      const r = await post('/api/editor/lane_sections', { pts: o.pts, width_m: Number(o.props.width_m ?? 4),
+        sections: (o.props.sections ?? []).map((sc) => ({ from: sc.from, to: sc.to })), id: o.id });
+      if (!r.sections.length && !r.absorb.length) say('Geen sloot, weg, hek of dijk gevonden op dit rijpad zonder stuk.');
+      else {
+        const res = absorbInto(objs, hidden, o, r);
+        commit(res.list, res.hid);
+        sel = [key(res.lane)];
+        say(`${res.n} stukken toegevoegd${res.absorbed.length ? `; losse doorgangen opgenomen in het rijpad: ${res.absorbed.join(', ')}` : ''}. Kijk de breedtes na en bewaar.`);
+      }
+    } catch (err) { say(String(err.message || err), 'fout'); }
+    busy = '';
+  }
+
+  async function findAllSections() {
+    const lanes = objs.filter((o) => isLane(o) && !hiddenSet.has(key(o)));
+    if (!lanes.length) { say('Er zijn nog geen rijpaden.', 'warn'); return; }
+    busy = 'oversteken zoeken op alle rijpaden...';
+    let list = objs, hid = hidden, n = 0;
+    const absorbed = [];
+    try {
+      for (const o of lanes) {
+        const cur = list.find((x) => x.layer === 'passages' && x.id === o.id) ?? o;
+        const r = await post('/api/editor/lane_sections', { pts: cur.pts, width_m: Number(cur.props.width_m ?? 4),
+          sections: (cur.props.sections ?? []).map((sc) => ({ from: sc.from, to: sc.to })), id: cur.id });
+        if (!r.sections.length && !r.absorb.length) continue;
+        const res = absorbInto(list, hid, cur, r);
+        list = res.list; hid = res.hid; n += res.n; absorbed.push(...res.absorbed);
+      }
+      if (list === objs) say('Alle rijpaden hebben al een stuk waar ze een sloot, weg, hek of dijk kruisen.');
+      else {
+        commit(list, hid);
+        say(`${n} stukken toegevoegd op ${lanes.length} rijpaden${absorbed.length ? `; ${absorbed.length} losse doorgangen opgenomen` : ''}. Kijk ze na en bewaar.`);
+      }
+    } catch (err) { say(String(err.message || err), 'fout'); }
+    busy = '';
+  }
 
   function deleteVertex() {
     const v = selVertex, o = objs.find((x) => key(x) === v?.k);
@@ -431,6 +495,18 @@ import { onMount } from 'svelte';
       }
       ctx.beginPath(); path(ctx, o.pts, false);
       ctx.strokeStyle = selected ? '#ffffff' : s.stroke; ctx.lineWidth = selected ? 2.6 : s.lw; ctx.stroke();
+      if (isLane(o)) for (const sc of o.props.sections ?? []) {        // stukken: dam, hek, oversteek op de lijn
+        const piece = sectionLine(o.pts, sc);
+        if (piece.length < 2) continue;
+        const col = SECTION_COLOR[sc.kind] ?? '#b58cff', sw = Number(sc.width_m ?? o.props.width_m ?? 4);
+        ctx.lineCap = 'butt'; ctx.setLineDash([]);
+        if (sw * view.s > 3) {
+          ctx.beginPath(); path(ctx, piece, false); ctx.strokeStyle = col + '66'; ctx.lineWidth = sw * view.s; ctx.stroke();
+        }
+        ctx.beginPath(); path(ctx, piece, false); ctx.strokeStyle = '#10180a'; ctx.lineWidth = 7; ctx.stroke();
+        ctx.beginPath(); path(ctx, piece, false); ctx.strokeStyle = col; ctx.lineWidth = 4.5; ctx.stroke();
+        if (view.s > 1.2) label(ctx, sc.name || sc.kind, tx(piece[0][0]), ty(piece[0][1]) - 8, col);
+      }
       if (o.layer === 'passages' && o.pts.length > 1) {        // pijl: richting van de rijlijn
         const a = o.pts[o.pts.length - 2], b = o.pts[o.pts.length - 1], ang = Math.atan2(-(b[1] - a[1]), b[0] - a[0]);
         ctx.save(); ctx.translate(tx(b[0]), ty(b[1])); ctx.rotate(ang);
@@ -648,6 +724,18 @@ import { onMount } from 'svelte';
       redraw();
       return;
     }
+    if (tool === 'section') {                          // stuk aanwijzen: twee klikken op de lijn van het rijpad
+      if (!isLane(one)) { tool = 'select'; return; }
+      const q = projectOnLine(one.pts, p).q.map((v) => Math.round(v * 1000) / 1000);
+      if (!draft.length) { draft = [q]; redraw(); return; }
+      const sc = { kind: sectionKind, from: draft[0], to: q, confirm: ['oversteek', 'weg'].includes(sectionKind) };
+      draft = [];
+      if (sectionLine(one.pts, sc).length < 2) { say('Te kort: klik begin en eind van het stuk op de lijn.', 'warn'); return; }
+      setSections(one, [...(one.props.sections ?? []), sc]);
+      tool = 'select';
+      say(`${sectionKind} toegevoegd (${fmtLen(sectionLen(one, sc))}). Pas breedte en snelheid aan in het paneel.`);
+      return;
+    }
     const sp = snap(p, snapObjs(), tol(), e.altKey ? {} : snapOpt).p;
     if (tool === 'draw' && schema[drawLayer].geom === 'point') { addObject(drawLayer, [sp]); return; }
     if (draft.length && dist(draft[draft.length - 1], sp) * view.s < 3) return;      // dubbelklik: geen dubbel punt
@@ -670,7 +758,8 @@ import { onMount } from 'svelte';
       drag.moved = true; dirty = true;
       redraw(); return;
     }
-    cursor = tool === 'select' ? { p, kind: '' } : snap(p, snapObjs(), tol(), e.altKey ? {} : snapOpt);
+    cursor = tool === 'select' ? { p, kind: '' } : tool === 'section' && isLane(one) ? { p: projectOnLine(one.pts, p).q, kind: 'rand' }
+      : snap(p, snapObjs(), tol(), e.altKey ? {} : snapOpt);
     redraw();
   }
 
@@ -713,6 +802,7 @@ import { onMount } from 'svelte';
 
   function setTool(t, layer = null) {
     if ((t === 'hole' || t === 'split') && one?.layer !== 'fields') { say('Kies eerst één veld.', 'warn'); return; }
+    if (t === 'section' && !isLane(one)) { say('Kies eerst één rijpad.', 'warn'); return; }
     tool = t; draft = [];
     if (layer) { drawLayer = layer; layerUi[layer].visible = true; layerUi[layer].locked = false; }
     redraw();
@@ -762,6 +852,7 @@ import { onMount } from 'svelte';
     : tool === 'hole' ? 'Gat in het veld: klik de hoekpunten, dubbelklik = klaar'
       : tool === 'split' ? 'Veld splitsen: teken een lijn van rand tot rand, dubbelklik = klaar'
         : tool === 'measure' ? 'Meetlat: klik punten, Esc = wissen'
+          : tool === 'section' ? `${sectionKind} op het rijpad: klik begin en eind op de lijn, Esc = stoppen`
           : 'Klik = kiezen (shift = meer) · sleep een punt · klik op een rand-bolletje = punt erbij · Delete = weg');
 </script>
 
@@ -791,6 +882,7 @@ import { onMount } from 'svelte';
     <button class:active={aerialOn} onclick={toggleAerial} title="Luchtfoto van PDOK als achtergrond">Luchtfoto</button>
     <span class="grow"></span>
     <button onclick={suggest} title="Doorgangen voorstellen: plekken waar twee gebieden zonder sloot of hek aan elkaar grenzen">Voorstel doorgangen</button>
+    <button onclick={findAllSections} title="Op elk rijpad: waar het een sloot, weg, hek of dijk kruist een stuk dam/oversteek/hek maken, en losse doorgangen die op de lijn liggen in het rijpad opnemen">Oversteken in rijpaden</button>
     <button onclick={runCheck} title="Welke velden zijn bereikbaar, welke doorgangen kloppen niet">Controleer</button>
     <button class="primary" onclick={save} disabled={!dirty || !!busy} title="Bewaren in farm.json (Ctrl+S)">Bewaren{dirty ? ' •' : ''}</button>
   </div>
@@ -849,7 +941,7 @@ import { onMount } from 'svelte';
           <div class="row"><b class="grow">{s.label}</b>
             <span class="badge {one.source === 'eigen' ? 'eigen' : one.dirty ? 'over' : 'bron'}">{one.source === 'eigen' ? 'eigen' : one.dirty ? 'overschreven' : 'bron'}</span></div>
           <div class="tiny muted">{one.id}</div>
-          {#each s.props as [k, lab, typ, def, choices]}
+          {#each s.props.filter((q) => q[2] !== 'sections' && (one.layer !== 'passages' || one.props.kind === 'rijpad' || !['surface', 'bend_width_m'].includes(q[0]))) as [k, lab, typ, def, choices]}
             <label class="prop">{lab}
               {#if typ === 'select'}
                 <select value={one.props[k] ?? def} disabled={!s.edit} onchange={(e) => setProp(one, k, e.currentTarget.value, typ)}>
@@ -894,14 +986,49 @@ import { onMount } from 'svelte';
           {/if}
           {#if one.layer === 'passages'}
             <div class="row"><button onclick={() => commit(replaceObj(one, touch(one, { pts: [...one.pts].reverse() })))}>Richting omdraaien</button></div>
-            <div class="tiny muted">Teken de rijlijn van binnen het ene veld (of het erf) tot binnen het andere. De robot gaat
-              alleen hier over een sloot, dijk, hek of weg.</div>
+            {#if one.props.kind !== 'rijpad'}
+              <div class="tiny muted">Teken de rijlijn van binnen het ene veld (of het erf) tot binnen het andere. De robot gaat
+                alleen hier over een sloot, dijk, hek of weg. Ligt hij op een rijpad? Maak er dan een stuk van dat rijpad
+                van (rijpad kiezen, "Oversteken zoeken").</div>
+            {/if}
             {#if one.props.kind === 'rijpad'}
               <div class="tiny muted"><b>Rijpad</b> = vaste rijlijn met een zone (de breedte) eromheen. Zodra er rijpaden zijn
                 rijdt de robot buiten de velden alleen nog over deze lijnen en stopt hij als hij uit de zone komt. Teken de
                 lijn tot IN het veld; laat rijpaden elkaar raken of kruisen om ze te verbinden. Voor de draaicirkel heeft
                 een bocht meer ruimte nodig: vul <b>breedte in de bocht</b> in, dan is de zone alleen rond elke knik en aan
-                de einden zo breed en blijft het pad verder smal. Een rijpad haalt geen sloot weg: over een dam teken je ook de dam.</div>
+                de einden zo breed en blijft het pad verder smal. <b>Ondergrond</b> telt mee in de routekeuze (liefst verhard).</div>
+              <div class="sec">Stukken op dit rijpad</div>
+              <div class="tiny muted">Een dam, hek, brug of oversteek is een <b>stuk van deze lijn</b>, niet iets los eroverheen:
+                daar mag het rijpad over de sloot, het hek of de weg, met een eigen (smallere) zone, snelheid en eventueel
+                eerst stoppen. <b>weg</b> = een stuk langs de openbare weg, <b>oversteek</b> = dwars over de weg (beide eerst stoppen). <b>streng</b> = alleen smaller of langzamer.</div>
+              {#each one.props.sections ?? [] as sc, i}
+                <div class="secbox" style="border-left-color:{SECTION_COLOR[sc.kind] ?? '#b58cff'}">
+                  <div class="row">
+                    <select value={sc.kind} onchange={(e) => setSection(one, i, { kind: e.currentTarget.value, ...(['oversteek', 'weg'].includes(e.currentTarget.value) ? { confirm: true } : {}) })}>
+                      {#each sectionKinds as k}<option value={k}>{k}</option>{/each}
+                    </select>
+                    <span class="grow small muted">{fmtLen(sectionLen(one, sc))}</span>
+                    <button class="ghost" title="Stuk weghalen" onclick={() => setSections(one, (one.props.sections ?? []).filter((_, j) => j !== i))}>×</button>
+                  </div>
+                  <div class="row small">
+                    <label title="Breedte van de zone op dit stuk; leeg = die van het rijpad">breedte
+                      <input class="mini" type="number" step="0.1" min="0.5" value={sc.width_m ?? ''} placeholder={String(one.props.width_m ?? 4)}
+                        onchange={(e) => setSection(one, i, { width_m: e.currentTarget.value === '' ? null : Number(e.currentTarget.value) })} /></label>
+                    <label title="Maximale snelheid op dit stuk; leeg = die van het rijpad">km/h
+                      <input class="mini" type="number" step="0.1" min="0.2" value={sc.max_speed_kmh ?? ''} placeholder={String(one.props.max_speed_kmh ?? 2)}
+                        onchange={(e) => setSection(one, i, { max_speed_kmh: e.currentTarget.value === '' ? null : Number(e.currentTarget.value) })} /></label>
+                    <label class="chk" title="Eerst stoppen en wachten op vrijgave"><input type="checkbox" checked={!!sc.confirm}
+                      onchange={(e) => setSection(one, i, { confirm: e.currentTarget.checked })} />stoppen</label>
+                  </div>
+                  {#if sc.reason}<div class="tiny muted">{sc.reason}</div>{/if}
+                </div>
+              {/each}
+              <div class="row">
+                <select bind:value={sectionKind} title="Soort stuk">{#each sectionKinds as k}<option value={k}>{k}</option>{/each}</select>
+                <button class:active={tool === 'section'} onclick={() => setTool('section')} title="Klik begin en eind op de lijn">Stuk aanwijzen</button>
+              </div>
+              <div class="row"><button onclick={() => findSections(one)}
+                title="Waar dit rijpad een sloot, weg, hek of dijk kruist een stuk maken; losse doorgangen op de lijn opnemen">Oversteken zoeken</button></div>
             {/if}
           {/if}
           {#if one.layer === 'zones'}
@@ -1063,6 +1190,8 @@ import { onMount } from 'svelte';
   .tabs button.active { color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); background: var(--accent-soft); }
   .body { padding: 12px; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 6px; }
   .prop { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+  .secbox { border-left: 3px solid #b58cff; padding: 4px 0 4px 8px; margin: 4px 0; display: flex; flex-direction: column; gap: 4px; }
+  .secbox label { display: flex; align-items: center; gap: 4px; }
   .prop input[type='checkbox'] { align-self: flex-start; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px; }
   .facts { display: flex; flex-wrap: wrap; gap: 3px 12px; color: var(--muted); margin: 4px 0; }

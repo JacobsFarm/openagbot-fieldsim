@@ -96,7 +96,7 @@ def build_terrain(world) -> Terrain:
     for d in getattr(world, "dikes", []):
         _raise_dike(raise_, gx, gy, d)
     deck = None
-    for p in getattr(world, "passages", []):
+    for p in (world.crossings() if hasattr(world, "crossings") else []):
         if len(p.xy) < 2:
             continue
         m = _corridor_mask(gx, gy, p.xy, p.width_m / 2.0)

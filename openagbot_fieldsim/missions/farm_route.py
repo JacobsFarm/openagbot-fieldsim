@@ -11,6 +11,15 @@ De robot mag op drie soorten plekken rijden:
   - over een rijpad (doorgang van de soort `rijpad`, zie missions/lanes.py): een vaste lijn met een zone eromheen.
     Zodra er rijpaden getekend zijn rijdt hij buiten de velden ALLEEN nog over rijpaden en doorgangen (`strict`);
     het vrije rijden over erf en kavelpad vervalt dan. Boerderij-instelling `transit_mode`: auto | rijpaden | vrij.
+    Een dam, hek, brug of oversteek op een rijpad is een STUK van dat rijpad (`Passage.sections`) met een eigen,
+    strengere zone, snelheid en eventueel eerst stoppen: één lijn, niets over elkaar getekend.
+
+Routekeuze (`PlanSettings.route_pref`): "verhard" = liefst over verharding en erf, kavelpad iets minder, gras en
+vooral dwars door een veld zwaarder (de afstand telt met een factor, zie SURFACE_COST); "kortst" = gewoon de kortste
+weg. Dwars door een veld mag altijd, als dat de enige of (met de factor) de beste weg is.
+
+`plan_goto` is de losse rit: "rijd naar veld X" (of terug naar de startplek, of naar een punt) zonder werk, vanaf de
+plek van de robot. Zelfde graaf, zelfde missiebestand, alleen transport en doorgangen.
 
 Een veld of rijgebied verlaat hij ALLEEN via een doorgang. Twee velden die tegen elkaar liggen zijn dus niet
 vanzelf verbonden: zonder doorgang rijdt de robot er niet tussendoor en dus ook nooit ongemerkt over een sloot.
@@ -37,11 +46,15 @@ from openagbot_fieldsim.missions.boundary import effective_clearance, field_area
 from openagbot_fieldsim.missions.dubins import dubins_all
 from openagbot_fieldsim.missions.field_plan import (FORMAT, VERSION, FieldPlanner, PlanSettings, Segment, _compass,
                                                     _poly_json, _r, robot_turn_radius)
-from openagbot_fieldsim.missions.lanes import dedupe, fillet, is_lane, lane_corridor, turn_text
+from openagbot_fieldsim.missions.lanes import dedupe, fillet, is_lane, lane_corridor, section_at, turn_text
 from openagbot_fieldsim.missions.safety import check_path, geofence_export, hazards, passage_corridor, precheck_segments
 
 TRANSIT_SURFACES = ("yard", "paved", "track")
 PASSAGE_PENALTY_M = 5.0          # een doorgang telt iets zwaarder dan zijn lengte (langzaam, opletten)
+# Routekeuze "verhard": zo zwaar telt een meter op deze ondergrond (verhard = 1)
+SURFACE_COST = {"paved": 1.0, "yard": 1.0, "road": 1.0, "water": 1.0, "track": 1.15, "field": 1.8}
+OTHER_COST = 1.4                 # gras, berm, en wat de kaart verder kent
+LANE_SURFACE_COST = {"verhard": 1.0, "onverhard": 1.4, "veld": 1.8}
 SNAP_M = 10.0                    # zo ver mag een doorgang-einde of de startplek van een gebied af liggen
 MAX_VERTS = 220
 
@@ -177,7 +190,8 @@ class Region:
 
 class FarmGraph:
     def __init__(self, world, settings: PlanSettings | None = None, half_width_m: float | None = None,
-                 turn_radius_m: float | None = None, start_xy: tuple[float, float] | None = None):
+                 turn_radius_m: float | None = None, start_xy: tuple[float, float] | None = None,
+                 goal_xy: tuple[float, float] | None = None):
         self.world = world
         self.s = settings or PlanSettings()
         self.R = float(turn_radius_m or self.s.turn_radius_m or robot_turn_radius(1.2, 1.0, 30.0) * self.s.turn_margin)
@@ -202,16 +216,25 @@ class FarmGraph:
         self.lane_ok = None                           # waar robot en werktuig op een rijpad mogen komen
         self.start = None                             # (gebied, punt) waar de route begint (alleen bij start_xy)
         self.start_error: str | None = None
+        self.goal = None                              # (gebied, punt) waar een losse rit eindigt (alleen bij goal_xy)
+        self.goal_error: str | None = None
+        self.sections: dict = {}                      # stuk-id "<rijpad>@<n>" -> stuk (dam, hek, ... op een rijpad)
+        self.piece_sec: dict = {}                     # stuk van de graaf "<rijpad>#<n>" -> stuk of None
+        self.piece_cost: dict[str, float] = {}        # factor op de lengte voor de routekeuze
+        self.pref = getattr(self.s, "route_pref", "verhard") or "verhard"
         self._lines: dict[str, list] = {}
         self._splits: dict[str, list] = {}
         self._jxy: dict = {}
         self._uf: dict = {}
         self._turns: dict = {}
+        self._sec_keys: set = set()                   # knopen die er alleen zijn omdat daar een stuk begint/eindigt
         self._build_regions()
         self._prepare_lanes(lane_src)
         self._build_nodes()
         if start_xy is not None:
-            self._locate_start(start_xy)
+            self.start, self.start_error = self._anchor(start_xy, "de robot")
+        if goal_xy is not None:
+            self.goal, self.goal_error = self._anchor(goal_xy, "het doel")
         self._finish_lanes()
 
     # ------------------------------------------------------------------ gebieden
@@ -419,6 +442,12 @@ class FarmGraph:
                     for end in (self._lines[x][0], self._lines[x][-1]):
                         if LineString(self._lines[y]).distance(Point(end)) < 0.03:
                             self._split(y, end)
+        for lid in ids:                                          # begin en eind van elk stuk (dam, hek, ...)
+            for q in self.lanes[lid].section_passages():
+                self.sections[q.id] = q
+                for end in (q.xy[0], q.xy[-1]):
+                    k = self._split(lid, end)
+                    self._sec_keys.add(k)
         for lid in ids:                                          # waar het rijpad een veld in of uit gaat
             line = LineString(self._lines[lid])
             for r in self.regions:
@@ -433,29 +462,31 @@ class FarmGraph:
             return None
         return ("K", self._split(near[1], near[2])), near[2]
 
-    def _locate_start(self, xy) -> None:
-        """Waar begint de route? Met rijpaden: in een veld (vrij naar het rijpad), of binnen de zone van een rijpad
-        (hij pakt de lijn daar op). Anders weigert de planner: eerst met de hand naar een rijpad rijden."""
+    def _anchor(self, xy, who: str = "de robot"):
+        """Waar begint (of eindigt) de route? Met rijpaden: in een veld (vrij naar het rijpad), of binnen de zone van
+        een rijpad (hij pakt de lijn daar op). Geeft ((gebied, punt) of None, foutmelding of None). Zonder rijpaden
+        het dichtstbijzijnde gebied (veld of rijgebied)."""
         if not self.strict:
-            return
+            here = self.locate(xy)
+            return here, None if here else (f"{who} staat niet in of bij een veld of rijgebied (erf, pad, rijzone)")
         p = Point(xy)
         for i, r in enumerate(self.regions):
             if r.kind == "veld" and r.geom.buffer(self.half + 0.3, join_style="mitre").covers(p):
-                self.start = (i, r.snap(xy))
-                return
+                return (i, r.snap(xy)), None
         near = self._nearest_lane(xy)
         if near is not None and near[0] <= self.lanes[near[1]].width_m / 2.0:
-            self.start = (("K", self._split(near[1], near[2])), near[2])
-            return
+            return (("K", self._split(near[1], near[2])), near[2]), None
         if near is None:
-            self.start_error = ("de robot staat niet in een veld en er is geen bruikbaar rijpad: teken een rijpad "
-                                "(doorgang van de soort rijpad) van het erf naar het veld")
-        else:
-            lane = self.lanes[near[1]]
-            self.start_error = (f"de robot staat niet in een veld en niet op een rijpad: rijpad "
-                                f"'{lane.name or lane.id}' ligt {near[0]:.1f} m verderop en zijn zone is "
-                                f"{lane.width_m / 2.0:.1f} m aan elke kant. Rijd hem met de hand tot in de zone; "
-                                "daar pakt hij de lijn zelf op")
+            return None, (f"{who} staat niet in een veld en er is geen bruikbaar rijpad: teken een rijpad "
+                          "(doorgang van de soort rijpad) van het erf naar het veld")
+        lane = self.lanes[near[1]]
+        if who != "de robot":
+            return None, (f"{who} ligt niet in een veld en niet op een rijpad: rijpad '{lane.name or lane.id}' ligt "
+                          f"{near[0]:.1f} m verderop (zone {lane.width_m / 2.0:.1f} m aan elke kant)")
+        return None, (f"de robot staat niet in een veld en niet op een rijpad: rijpad "
+                      f"'{lane.name or lane.id}' ligt {near[0]:.1f} m verderop en zijn zone is "
+                      f"{lane.width_m / 2.0:.1f} m aan elke kant. Rijd hem met de hand tot in de zone; "
+                      "daar pakt hij de lijn zelf op")
 
     def _region_of(self, key):
         """Gebied van een knoop op een rijpad: het veld waar hij in ligt, anders de kruising zelf ("J:x,y")."""
@@ -477,12 +508,17 @@ class FarmGraph:
                 cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
             splits = sorted(self._splits[lid])
             merged = [splits[0]]
+            only_sec = [splits[0][1] in self._sec_keys]
             for d, k in splits[1:]:
                 if d - merged[-1][0] < 0.3:                      # zelfde plek: één knoop
                     self._uf[self._find(k)] = self._find(merged[-1][1])
+                    only_sec[-1] = only_sec[-1] and k in self._sec_keys
                 else:
                     merged.append((d, k))
+                    only_sec.append(k in self._sec_keys)
             self._splits[lid] = merged
+            self._sec_split = getattr(self, "_sec_split", {})
+            self._sec_split[lid] = only_sec
         for lid, p in self.lanes.items():
             pts = self._lines[lid]
             line = LineString(pts)
@@ -490,26 +526,58 @@ class FarmGraph:
             for a, b in zip(pts, pts[1:]):
                 cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
             merged = self._splits[lid]
+            # Bochten keuren over stukken heen die alleen op het begin of eind van een dam/hek/... geknipt zijn: de
+            # lijn loopt daar gewoon door. Op een kruising keurt _turn_ok de overgang.
+            groups, cur = [], [0]
+            for n in range(1, len(merged) - 1):
+                if self._sec_split[lid][n]:
+                    cur.append(n)
+                else:
+                    groups.append(cur)
+                    cur = [n]
+            groups.append(cur)
+            check: dict[int, tuple] = {}                      # stuk -> (bochten die niet passen, afgeronde lijn)
+            for grp in groups:
+                g0, g1 = merged[grp[0]][0], merged[grp[-1] + 1][0]
+                ga, gb = line.interpolate(g0), line.interpolate(g1)
+                gl = dedupe([(ga.x, ga.y), *[q for q, c in zip(pts, cum) if g0 + 0.05 < c < g1 - 0.05], (gb.x, gb.y)])
+                smooth, bad = fillet(gl, self.R, self.s.point_step_m)
+                sl = LineString(smooth)
+                for n in grp:
+                    lo, hi = merged[n][0], merged[n + 1][0]
+                    mine = [x for x in bad if lo - 0.05 <= line.project(Point(x["at"])) <= hi + 0.05]
+                    pa, pb = (sl.project(line.interpolate(d)) for d in (lo, hi))
+                    check[n] = (mine, _cut(sl, pa, pb) if len(grp) > 1 else smooth)
             for n, ((d0, k0), (d1, k1)) in enumerate(zip(merged, merged[1:])):
                 a, b = line.interpolate(d0), line.interpolate(d1)
                 piece = dedupe([(a.x, a.y), *[q for q, c in zip(pts, cum) if d0 + 0.05 < c < d1 - 0.05], (b.x, b.y)])
                 pid = f"{lid}#{n}"
-                smooth, bad = fillet(piece, self.R, self.s.point_step_m)
+                mid = LineString(piece).interpolate(0.5, normalized=True) if len(piece) >= 2 else a
+                sec = section_at(p, LineString([(q[0], q[1]) for q in p.xy]).project(mid))
+                width = sec.width_m if sec else p.width_m
+                bad, smooth = check[n]
                 reason = None
-                if bad:
+                if sec is not None and sec.width_m < 2.0 * self.half + 0.1:
+                    reason = (f"{sec.name} is te smal: {sec.width_m:.1f} m voor transportbreedte "
+                              f"{2.0 * self.half:.1f} m")
+                elif bad:
                     reason = turn_text(bad[0], self.R)
-                elif not self.lane_ok.covers(LineString(smooth).buffer(self.half)):
+                elif len(smooth) >= 2 and not self.lane_ok.covers(LineString(smooth).buffer(self.half)):
                     reason = (f"een bocht komt met draaicirkel {self.R:.1f} m buiten de zone van "
-                              f"{max(p.width_m, p.bend_width_m or 0.0):.1f} m breed; geef het rijpad een "
-                              f"grotere 'breedte in de bocht'")
+                              f"{max(width, p.bend_width_m or 0.0):.1f} m breed; geef het rijpad een "
+                              f"grotere 'breedte in de bocht'" + (f" of {sec.name} een bredere zone" if sec else ""))
                 if reason:
                     self.unusable[pid] = reason
                     if lid not in self.lane_notes:
                         self.lane_notes[lid] = f"{reason}; maak de bocht ruimer of de zone daar breder"
                         self.warnings.append(f"rijpad {p.name or p.id}: {self.lane_notes[lid]}")
                     continue
-                self.passages[pid] = replace(p, id=pid, xy=piece)
+                self.passages[pid] = replace(p, id=pid, xy=piece, width_m=width, sections=[],
+                                             max_speed_kmh=sec.max_speed_kmh if sec else p.max_speed_kmh,
+                                             confirm=sec.confirm if sec else p.confirm)
                 self.piece_lane[pid] = lid
+                self.piece_sec[pid] = sec
+                self.piece_cost[pid] = self._surface_cost(piece, p, sec)
                 self.nodes[(pid, 0)] = {"xy": (a.x, a.y), "region": self._region_of(k0), "passage": pid, "side": 0}
                 self.nodes[(pid, 1)] = {"xy": (b.x, b.y), "region": self._region_of(k1), "passage": pid, "side": 1}
         for n in self.nodes.values():                            # doorgang-einden die op een rijpad uitkwamen
@@ -517,6 +585,8 @@ class FarmGraph:
                 n["region"] = self._region_of(n["region"][1])
         if self.start is not None and isinstance(self.start[0], tuple):
             self.start = (self._region_of(self.start[0][1]), self.start[1])
+        if self.goal is not None and isinstance(self.goal[0], tuple):
+            self.goal = (self._region_of(self.goal[0][1]), self.goal[1])
 
     def _run(self, pid: str, from_side: int, reach_m: float | None = None) -> list:
         """Punten vanaf knoop (pid, from_side) langs het rijpad, door over de volgende stukken van hetzelfde rijpad,
@@ -541,11 +611,58 @@ class FarmGraph:
             self._turns[key] = not bad and self.lane_ok.covers(LineString(smooth).buffer(self.half))
         return self._turns[key]
 
+    def _surface_cost(self, pts, lane, sec) -> float:
+        """Factor op de lengte van een stuk rijpad voor de routekeuze: verhard 1, kavelpad iets meer, gras en veld
+        zwaarder. Bij routekeuze "kortst" altijd 1."""
+        if self.pref == "kortst":
+            return 1.0
+        if sec is not None and sec.kind in ("dam", "duiker", "brug", "hek", "oversteek", "weg", "oprit"):
+            return 1.0
+        if lane.surface in LANE_SURFACE_COST:
+            return LANE_SURFACE_COST[lane.surface]
+        line = LineString(pts)
+        n = max(2, int(line.length / 2.0) + 1)
+        tot = 0.0
+        for k in range(n):
+            q = line.interpolate(line.length * (k + 0.5) / n)
+            tot += SURFACE_COST.get(self._surface_kind(q), OTHER_COST)
+        return round(tot / n, 3)
+
+    def _surface_kind(self, q: Point) -> str:
+        """Ondergrond op punt q voor de routekeuze: verharding/erf/weg, kavelpad, veld, anders gras. Een eigen kleine
+        index (het 0,5 m-raster van de wereld bouwen kost op een echte boerderij tientallen seconden)."""
+        if not hasattr(self, "_surf"):
+            from shapely import STRtree
+            polys, kinds = [], []
+            for sf in self.world.surfaces:
+                if sf.kind in SURFACE_COST and sf.kind != "water" and len(sf.xy) >= 3:
+                    g = Polygon(sf.xy)
+                    polys.append(g if g.is_valid else g.buffer(0))
+                    kinds.append(sf.kind)
+            for f in self.world.fields:
+                if len(f.xy) >= 3:
+                    g = Polygon(f.xy)
+                    polys.append(g if g.is_valid else g.buffer(0))
+                    kinds.append("field")
+            self._surf = (STRtree(polys) if polys else None, polys, kinds)
+        tree, polys, kinds = self._surf
+        if tree is None:
+            return "grass"
+        hits = {kinds[i] for i in tree.query(q) if polys[i].covers(q)}
+        for kind in ("paved", "yard", "road", "track", "field"):
+            if kind in hits:
+                return kind
+        return "grass"
+
     def _dist(self, region, a, b) -> float:
-        """Afstand binnen een gebied; op een kruising van rijpaden liggen de knopen op dezelfde plek."""
+        """Kosten binnen een gebied (afstand, dwars door een veld met de veldfactor); op een kruising van rijpaden
+        liggen de knopen op dezelfde plek."""
         if isinstance(region, str):
             return math.hypot(a[0] - b[0], a[1] - b[1])
-        return self.regions[region].distance(a, b)
+        d = self.regions[region].distance(a, b)
+        if self.pref != "kortst" and self.regions[region].kind == "veld":
+            d *= SURFACE_COST["field"]
+        return d
 
     def region_name(self, region) -> str:
         return "kruising van rijpaden" if isinstance(region, str) else self.regions[region].name
@@ -586,7 +703,8 @@ class FarmGraph:
             pid, side = key
             if self._may_pass(pid, side):                        # door de doorgang naar de andere kant
                 other = (pid, 1 - side)
-                nd = d + _len(self.passage_points(pid, side)) + (0.0 if pid in self.piece_lane else PASSAGE_PENALTY_M)
+                nd = d + (_len(self.passage_points(pid, side)) * self.piece_cost[pid] if pid in self.piece_lane
+                          else _len(self.passage_points(pid, side)) + PASSAGE_PENALTY_M)
                 if other not in done and nd < dist.get(other, math.inf):
                     dist[other], prev[other] = nd, key
                     heapq.heappush(pq, (nd, other))
@@ -658,25 +776,43 @@ class FarmGraph:
             kind, ref, pts = hops[i]
             i += 1
             if kind == "doorgang" and ref in self.piece_lane:
-                # Opeenvolgende stukken rijpad worden één segment: de lijn, met de bochten afgerond op de draaicirkel.
-                # De robot bewaakt de breedte van het smalste rijpad in het segment.
-                line, ids = list(pts), [self.piece_lane[ref]]
+                # Opeenvolgende stukken rijpad worden één lijn, met de bochten afgerond op de draaicirkel. Die lijn
+                # wordt daarna weer geknipt waar de regels veranderen (ander rijpad, begin/eind van een dam, hek,
+                # ...): elk segment draagt zo zijn eigen breedte, snelheid en vrijgave naar de robot.
+                run = [(ref, list(pts))]
                 while i < len(hops) and hops[i][0] == "doorgang" and hops[i][1] in self.piece_lane:
-                    line += hops[i][2]
-                    if self.piece_lane[hops[i][1]] not in ids:
-                        ids.append(self.piece_lane[hops[i][1]])
+                    run.append((hops[i][1], list(hops[i][2])))
                     i += 1
-                lanes = [self.lanes[k] for k in ids]
+                line = [q for _, p in run for q in p]
                 smooth, bad = fillet(line, self.R, self.s.point_step_m)
                 ok = not bad and self.lane_ok.covers(LineString(smooth).buffer(self.half))
-                narrow = min(lanes, key=lambda q: q.width_m)
-                sg = Segment("doorgang", "rijpad " + " > ".join(q.name or q.id for q in lanes), "omhoog",
-                             min(speed_kmh, *(q.max_speed_kmh for q in lanes)), _with_theta(smooth), ok,
-                             {**(meta or {}), "doorgang": narrow.id, "soort": "rijpad", "rijpaden": ids,
-                              "bevestigen": True if any(q.confirm for q in lanes) else None})
-                if not ok:
-                    sg.meta["reden"] = "bocht past niet binnen de zone van het rijpad"
-                out.append(sg)
+                groups: list[list] = []                  # [regels, stukken, eindpunt]
+                for pid, p in run:
+                    key = self._rule_key(pid)
+                    if groups and groups[-1][0] == key:
+                        groups[-1][1].append(pid)
+                        groups[-1][2] = p[-1]
+                    else:
+                        groups.append([key, [pid], p[-1]])
+                sl = LineString(smooth)
+                cuts = [0.0] + [sl.project(Point(g[2])) for g in groups[:-1]] + [sl.length]
+                for (key, pids, _), c0, c1 in zip(groups, cuts, cuts[1:]):
+                    part = smooth if len(groups) == 1 else _cut(sl, c0, c1)
+                    if len(part) < 2:
+                        continue
+                    ids = list(dict.fromkeys(self.piece_lane[q] for q in pids))
+                    lanes = [self.lanes[k] for k in ids]
+                    sec = self.piece_sec.get(pids[0])
+                    rule = sec or lanes[0]
+                    names = " > ".join(q.name or q.id for q in lanes)
+                    lab = f"{sec.kind} op rijpad {names}" if sec else f"rijpad {names}"
+                    sg = Segment("doorgang", lab, "omhoog", min(speed_kmh, rule.max_speed_kmh), _with_theta(part), ok,
+                                 {**(meta or {}), "doorgang": rule.id, "soort": sec.kind if sec else "rijpad",
+                                  "rijpad": lanes[0].id, "rijpaden": ids, "breedte_m": rule.width_m,
+                                  "bevestigen": True if rule.confirm else None})
+                    if not ok:
+                        sg.meta["reden"] = "bocht past niet binnen de zone van het rijpad"
+                    out.append(sg)
             elif kind == "doorgang":
                 p = self.passages[ref]
                 out.append(Segment("doorgang", f"doorgang {p.name or p.id}", "omhoog",
@@ -687,6 +823,19 @@ class FarmGraph:
                 out.append(Segment("transport", label, "omhoog", speed_kmh, _with_theta(pts), True,
                                    {**(meta or {}), "gebied": self.regions[ref].name}))
         return out
+
+    def _rule_key(self, pid: str):
+        """Regels op dit stuk van de graaf. Opeenvolgende stukken met dezelfde regels worden één segment; een stuk
+        (dam, hek, ...) is altijd een eigen segment, zodat de robot daar zijn eigen breedte en vrijgave kent."""
+        sec = self.piece_sec.get(pid)
+        if sec is not None:
+            return ("stuk", sec.id)
+        p = self.passages[pid]
+        return ("rijpad", p.width_m, p.max_speed_kmh, bool(p.confirm))
+
+    def rule(self, rid: str):
+        """Rijpad, stuk van een rijpad of losse doorgang bij een id uit `meta["doorgang"]`."""
+        return self.lanes.get(rid) or self.sections.get(rid) or self.passages[rid]
 
     def _connects(self, p) -> list[str]:
         """Namen van de gebieden waar een doorgang of rijpad op aansluit."""
@@ -705,9 +854,19 @@ class FarmGraph:
                          "poly": _poly_json(r.geom.simplify(0.1))} for r in self.regions],
             "passages": [{"id": p.id, "name": p.name, "kind": p.kind, "usable": p.id not in self.unusable,
                           "reason": self.unusable.get(p.id) or self.lane_notes.get(p.id),
-                          "connects": self._connects(p)} for p in self.world.passages],
+                          "connects": self._connects(p),
+                          **({"sections": [{"id": q.id, "name": q.name, "kind": q.kind, "width_m": q.width_m}
+                                           for q in p.section_passages()]} if is_lane(p) else {})}
+                         for p in self.world.passages],
             "strict": self.strict, "skipped_fields": self.skipped, "warnings": self.warnings,
         }
+
+
+def _cut(line: LineString, a: float, b: float) -> list:
+    """Punten van `line` tussen booglengte a en b."""
+    from shapely.ops import substring
+    g = substring(line, a, b)
+    return [(c[0], c[1]) for c in g.coords] if g.geom_type == "LineString" else []
 
 
 def _points(geom) -> list:
@@ -757,6 +916,76 @@ def _approach(region: Region, pts: list, goal_pose, radius: float, step: float) 
     return _with_theta(pts, goal_pose[2])
 
 
+def _depart(region: Region, pts: list, start_pose, radius: float, step: float) -> list:
+    """Eerste stuk vanaf de robot: een Dubins-bocht vanuit de koers waarin hij NU staat naar de route, als die binnen
+    het gebied past. Zonder dit begint de route recht vooruit vanaf zijn plek, ook als hij de andere kant op kijkt,
+    en raakt hij bij het draaien al meteen naast het pad."""
+    total = _len(pts)
+    if total < 0.5:
+        return _with_theta(pts)
+    line = LineString(pts)
+    for ahead in (3.0 * radius, 5.0 * radius, 8.0 * radius, total):
+        d = min(ahead, total)
+        q = line.interpolate(d)
+        r = line.interpolate(max(0.0, d - 0.3))
+        if q.distance(r) < 1e-6:
+            continue
+        th = math.atan2(q.y - r.y, q.x - r.x)
+        for path in dubins_all(start_pose, (q.x, q.y, th), radius):
+            sample = path.sample(step)
+            if region.ok.covers(LineString([(p[0], p[1]) for p in sample])):
+                rest = [(p[0], p[1]) for p in pts if line.project(Point(p)) > d + 0.05]
+                return sample + _with_theta([(q.x, q.y), *rest])[1:]
+        if d >= total:
+            break
+    return _with_theta(pts)
+
+
+def _check_and_count(world, segments, fields_out, used_passages, half, s, warnings) -> tuple[list, dict]:
+    """Veiligheidscontrole van het transport en de cijfers van een missie (boerderij of losse rit)."""
+    transit = [sg for sg in segments if sg.type in ("transport", "doorgang")]
+    pre = precheck_segments(world, transit, half, date=s.date, mission_dike_mode=s.dike_mode)
+    # Alleen wat een gevaar raakt telt als overtreding; een baan die een paar cm over de rand van het rijgebied
+    # komt (sg.ok False zonder reden) staat bij de waarschuwingen van dat veld.
+    violations = [{"segment": i, "segment_label": sg.label, "label": sg.meta["reden"]}
+                  for i, sg in enumerate(segments) if not sg.ok and sg.meta.get("reden")]
+    if pre["violations"]:
+        warnings.append(f"veiligheidscontrole: {len(pre['violations'])} transportstukken raken een gevaar")
+    by_type: dict[str, dict] = {}
+    total_t = 0.0
+    for sg in segments:
+        d = by_type.setdefault(sg.type, {"n": 0, "length_m": 0.0, "time_s": 0.0})
+        length = sg.length
+        t = length / max(0.1, sg.speed_kmh / 3.6)
+        d["n"] += 1
+        d["length_m"] += length
+        d["time_s"] += t
+        total_t += t
+    for d in by_type.values():
+        d["length_m"] = round(d["length_m"], 1)
+        d["time_s"] = round(d["time_s"], 0)
+    total_len = sum(d["length_m"] for d in by_type.values())
+    work_len = sum(d["length_m"] for k, d in by_type.items() if k in ("rondje", "baan"))
+    transit_len = sum(d["length_m"] for k, d in by_type.items() if k in ("transport", "doorgang"))
+    worked = sum(f["worked_m2"] for f in fields_out)
+    stats = {"fields": len(fields_out), "worked_m2": round(worked, 1),
+             "allowed_m2": round(sum(f["allowed_m2"] for f in fields_out), 1),
+             "length_m": round(total_len, 1), "work_length_m": round(work_len, 1),
+             "transport_m": round(transit_len, 1), "passages": len(used_passages),
+             "efficiency_pct": round(100.0 * work_len / max(1.0, total_len), 1),
+             "time_min": round(total_t / 60.0, 1),
+             "ha_per_h": round(worked / 1e4 / max(1e-6, total_t / 3600.0), 3), "by_type": by_type}
+    return violations, stats
+
+
+def _turn_radius(s: PlanSettings, vehicle) -> float:
+    if s.turn_radius_m:
+        return float(s.turn_radius_m)
+    wb, tw, ang = (1.2, 1.0, 30.0) if vehicle is None else (vehicle.wheelbase_m, vehicle.track_width_m,
+                                                           vehicle.max_wheel_angle_deg)
+    return robot_turn_radius(wb, tw, ang) * s.turn_margin
+
+
 # ---------------------------------------------------------------------------------------------------- missie
 def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings | dict | None = None, vehicle=None,
               start_xy: tuple[float, float] | None = None, return_home: bool = True, order: str = "auto") -> dict:
@@ -766,12 +995,7 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
     """
     t0 = time.time()
     s = settings if isinstance(settings, PlanSettings) else PlanSettings.from_dict(settings)
-    if s.turn_radius_m:
-        R = float(s.turn_radius_m)
-    else:
-        wb, tw, ang = (1.2, 1.0, 30.0) if vehicle is None else (vehicle.wheelbase_m, vehicle.track_width_m,
-                                                               vehicle.max_wheel_angle_deg)
-        R = robot_turn_radius(wb, tw, ang) * s.turn_margin
+    R = _turn_radius(s, vehicle)
     if start_xy is None:
         sx, sy, _ = world.start_xy_heading()
         start_xy = (sx, sy)
@@ -790,7 +1014,7 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
         else:
             todo.append(fid)
 
-    here = graph.start if graph.strict else graph.locate(start_xy)
+    here = graph.start
     if here is None and graph.strict:
         raise ValueError(graph.start_error or "de startplek ligt niet in een veld of op een rijpad")
     if here is None:
@@ -815,8 +1039,8 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
             kind, ref, pts = hops[-1]
             segs[-1].pts = _approach(graph.regions[ref], pts, goal_pose, R, s.point_step_m)
         for sg in segs:
-            for pid in (sg.meta.get("rijpaden") or [sg.meta["doorgang"]]) if sg.type == "doorgang" else []:
-                if pid not in used_passages:
+            for pid in ([sg.meta["doorgang"], *(sg.meta.get("rijpaden") or [])] if sg.type == "doorgang" else []):
+                if pid and pid not in used_passages:
                     used_passages.append(pid)
         segments.extend(sg for sg in segs if len(sg.pts) >= 2)
 
@@ -882,47 +1106,107 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
         reasons = "; ".join(f"{u['name']}: {u['reason']}" for u in unreachable[:4])
         raise ValueError(f"geen enkel veld is te bereiken ({reasons})" if unreachable else "geen velden om te plannen")
 
-    transit = [sg for sg in segments if sg.type in ("transport", "doorgang")]
-    pre = precheck_segments(world, transit, half, date=s.date, mission_dike_mode=s.dike_mode)
-    # Alleen wat een gevaar raakt telt als overtreding; een baan die een paar cm over de rand van het rijgebied
-    # komt (sg.ok False zonder reden) staat bij de waarschuwingen van dat veld.
-    violations = [{"segment": i, "segment_label": sg.label, "label": sg.meta["reden"]}
-                  for i, sg in enumerate(segments) if not sg.ok and sg.meta.get("reden")]
-    if pre["violations"]:
-        warnings.append(f"veiligheidscontrole: {len(pre['violations'])} transportstukken raken een gevaar")
+    violations, stats = _check_and_count(world, segments, fields_out, used_passages, half, s, warnings)
     if unreachable:
         warnings.append(f"{len(unreachable)} velden niet in de missie: " +
                         ", ".join(u["name"] for u in unreachable[:6]))
-
-    by_type: dict[str, dict] = {}
-    total_t = 0.0
-    for sg in segments:
-        d = by_type.setdefault(sg.type, {"n": 0, "length_m": 0.0, "time_s": 0.0})
-        length = sg.length
-        t = length / max(0.1, sg.speed_kmh / 3.6)
-        d["n"] += 1
-        d["length_m"] += length
-        d["time_s"] += t
-        total_t += t
-    for d in by_type.values():
-        d["length_m"] = round(d["length_m"], 1)
-        d["time_s"] = round(d["time_s"], 0)
-    total_len = sum(d["length_m"] for d in by_type.values())
-    work_len = sum(d["length_m"] for k, d in by_type.items() if k in ("rondje", "baan"))
-    transit_len = sum(d["length_m"] for k, d in by_type.items() if k in ("transport", "doorgang"))
-    worked = sum(f["worked_m2"] for f in fields_out)
-    stats = {"fields": len(fields_out), "worked_m2": round(worked, 1),
-             "allowed_m2": round(sum(f["allowed_m2"] for f in fields_out), 1),
-             "length_m": round(total_len, 1), "work_length_m": round(work_len, 1),
-             "transport_m": round(transit_len, 1), "passages": len(used_passages),
-             "efficiency_pct": round(100.0 * work_len / max(1.0, total_len), 1),
-             "time_min": round(total_t / 60.0, 1),
-             "ha_per_h": round(worked / 1e4 / max(1e-6, total_t / 3600.0), 3), "by_type": by_type}
     return {
         "kind": "boerderij", "field_id": None, "settings": asdict(s), "turn_radius_m": round(R, 3),
         "half_width_m": half, "order": [f["id"] for f in fields_out], "fields": fields_out, "segments": segments,
         "allowed": allowed, "graph": graph, "passages_used": used_passages, "unreachable": unreachable,
         "safety": {"ok": not violations, "violations": violations, "half_width_m": round(half, 3)},
+        "stats": stats, "warnings": warnings, "plan_time_s": round(time.time() - t0, 2),
+    }
+
+
+def resolve_target(world, target: str):
+    """Doel van een losse rit: (punt of None, naam, veld-id of None). "veld:<id>", "startplek" of "punt:x,y"."""
+    if target.startswith("veld:"):
+        fid = target[5:]
+        try:
+            fld = world.field_by_id(fid)
+        except KeyError:
+            raise ValueError(f"veld {fid} bestaat niet")
+        sps = world.start_points_of(fid) if hasattr(world, "start_points_of") else []
+        return (tuple(sps[0].xy) if sps else None), fld.name, fid
+    if target in ("startplek", "start", "schuur"):
+        sx, sy, _ = world.start_xy_heading()
+        return (sx, sy), "de startplek", None
+    if target.startswith("punt:"):
+        try:
+            x, y = (float(v) for v in target[5:].split(","))
+        except ValueError:
+            raise ValueError(f"onleesbaar punt: {target}")
+        return (x, y), f"punt {x:.0f}, {y:.0f}", None
+    raise ValueError(f"onbekend doel: {target} (veld:<id>, startplek of punt:x,y)")
+
+
+def plan_goto(world, target: str, settings: PlanSettings | dict | None = None, vehicle=None,
+              start_xy: tuple[float, float] | None = None, start_heading_deg: float | None = None) -> dict:
+    """Losse rit zonder werk: van de robot (of de startplek) naar een veld, terug naar de startplek of naar een punt.
+
+    Zelfde netwerk als de boerderijmissie: rijpaden met hun stukken (dam, hek, ...), losse doorgangen, en dwars door
+    een veld als dat de beste weg is. Naar een veld eindigt de rit op het startpunt van dat veld (als het er een
+    heeft), anders een paar meter binnen het veld waar de route binnenkomt.
+    """
+    t0 = time.time()
+    s = settings if isinstance(settings, PlanSettings) else PlanSettings.from_dict(settings)
+    R = _turn_radius(s, vehicle)
+    if start_xy is None:
+        sx, sy, _ = world.start_xy_heading()
+        start_xy = (sx, sy)
+    goal_xy, goal_name, fid = resolve_target(world, target)
+    graph = FarmGraph(world, s, turn_radius_m=R, start_xy=start_xy, goal_xy=goal_xy)
+    warnings = list(graph.warnings)
+    here = graph.start
+    if here is None:
+        raise ValueError(graph.start_error or "de robot staat niet op een plek waar de route kan beginnen")
+    if isinstance(here[0], str):
+        warnings.append("de robot staat op een rijpad en pakt de lijn daar op")
+    dist, prev = graph.dijkstra(*here)
+    if fid is not None:
+        ri = graph.field_region(fid)
+        if ri is None:
+            raise ValueError(f"{goal_name}: {graph.skipped.get(fid, 'geen rijgebied in dit veld')}")
+        dst = graph.goal if graph.goal is not None and graph.goal[0] == ri else None
+        if dst is None:
+            d, key = graph.entry(ri, here[0], here[1], dist)
+            if d == math.inf:
+                raise ValueError(f"geen route naar {goal_name}: " + ("geen rijpad of doorgang tot in dit veld"
+                                 if graph.strict else "geen doorgang naar dit veld"))
+            region = graph.regions[ri]
+            entry = here[1] if key is None else graph.nodes[key]["xy"]
+            inside = region.path(entry, region.snap((region.geom.centroid.x, region.geom.centroid.y))) or [entry]
+            line = LineString(inside) if len(inside) >= 2 else None
+            q = line.interpolate(min(6.0, line.length)) if line is not None else Point(entry)
+            dst = (ri, (q.x, q.y))
+    else:
+        dst = graph.goal
+        if dst is None:
+            raise ValueError(graph.goal_error or f"{goal_name} ligt niet op een rijpad of in een veld")
+    hops = graph.hops(here[0], here[1], dst[0], dst[1], dist, prev)
+    if hops is None:
+        raise ValueError(f"geen route naar {goal_name} via rijpaden en doorgangen (doorgang met één richting?)")
+    segments = [sg for sg in graph.segments(hops, f"naar {goal_name}", s.transport_speed_kmh,
+                                            {"veld": fid} if fid else None) if len(sg.pts) >= 2]
+    if start_heading_deg is not None and segments and segments[0].type == "transport" and hops[0][0] == "gebied":
+        # vertrekken vanuit de koers waarin de robot staat (kompas -> wiskundig)
+        pose = (start_xy[0], start_xy[1], math.radians(90.0 - start_heading_deg))
+        segments[0].pts = _depart(graph.regions[hops[0][1]], [(p[0], p[1]) for p in segments[0].pts], pose, R,
+                                  s.point_step_m)
+    if not segments:
+        raise ValueError(f"de robot staat al bij {goal_name}")
+    used: list[str] = []
+    for sg in segments:
+        for pid in ([sg.meta["doorgang"], *(sg.meta.get("rijpaden") or [])] if sg.type == "doorgang" else []):
+            if pid and pid not in used:
+                used.append(pid)
+    violations, stats = _check_and_count(world, segments, [], used, graph.half, s, warnings)
+    return {
+        "kind": "rit", "goto": {"target": target, "name": goal_name, "field": fid}, "field_id": fid,
+        "settings": asdict(s), "turn_radius_m": round(R, 3), "half_width_m": graph.half, "order": [], "fields": [],
+        "segments": segments, "allowed": [], "graph": graph, "passages_used": used, "unreachable": [],
+        "safety": {"ok": not violations, "violations": violations, "half_width_m": round(graph.half, 3)},
         "stats": stats, "warnings": warnings, "plan_time_s": round(time.time() - t0, 2),
     }
 
@@ -943,7 +1227,7 @@ def farm_view(plan: dict) -> dict:
                      for sg in plan["segments"]],
         "graph": g.view(), "passages_used": plan["passages_used"], "unreachable": plan["unreachable"],
         "safety": plan["safety"], "stats": plan["stats"], "warnings": plan["warnings"],
-        "plan_time_s": plan["plan_time_s"],
+        "plan_time_s": plan["plan_time_s"], "goto": plan.get("goto"),
     }
 
 
@@ -968,19 +1252,21 @@ def to_veldmissie_farm(plan: dict, world) -> dict:
                 seg[k] = sg.meta[k]
         segs.append(seg)
     s = plan["settings"]
-    used = [g.lanes.get(pid) or g.passages[pid] for pid in plan["passages_used"]]
-    corridors = [lane_corridor(p) if is_lane(p) else passage_corridor(p) for p in used]
+    used = [g.rule(pid) for pid in plan["passages_used"]]
+    corridors = [lane_corridor(p) if is_lane(p) and p.id in g.lanes else passage_corridor(p) for p in used]
+    # Gebieden waar het transport vrij doorheen rijdt (rijgebied, of dwars door een veld dat niet bewerkt wordt)
     regions = [r.geom.buffer(plan["half_width_m"], join_style="mitre") for r in g.regions
-               if r.kind == "rijgebied" and any(sg.meta.get("gebied") == r.name for sg in plan["segments"])]
+               if any(sg.type == "transport" and sg.meta.get("gebied") == r.name for sg in plan["segments"])]
     allowed = [a for a in (*plan["allowed"], *regions, *corridors) if a is not None and not a.is_empty]
     return {
-        "format": FORMAT, "versie": VERSION, "soort": "boerderij",
+        "format": FORMAT, "versie": VERSION, "soort": "rit" if plan.get("kind") == "rit" else "boerderij",
         "gemaakt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "velden": [{"id": fl["id"], "naam": fl["name"], "rondjes": fl["rounds"], "koers_deg": fl["swath_heading_deg"],
                     "bewerkt_m2": fl["worked_m2"]} for fl in plan["fields"]],
         "volgorde": plan["order"],
         "doorgangen": [{"id": p.id, "naam": p.name, "soort": p.kind, "breedte_m": p.width_m,
                         **({"bochtbreedte_m": p.bend_width_m} if p.bend_width_m else {}),
+                        **({"rijpad": p.lane} if getattr(p, "lane", None) else {}),
                         "richting": p.direction, "max_snelheid_kmh": p.max_speed_kmh, "bevestigen": p.confirm,
                         "lijn": [ll(q) for q in p.xy]}
                        for p in used],
@@ -1052,3 +1338,77 @@ def suggest_passages(world, settings: PlanSettings | dict | None = None, max_gap
                             "width_m": width, "kind": "hek" if d < 6.0 else "dam", "gap_m": round(d, 1),
                             "name": f"{a.name} - {b.name}", "connects": [a.name, b.name]})
     return out
+
+
+# Wat voor stuk past bij een gevaar dat een rijpad kruist
+SECTION_FOR = {"water": "dam", "weg": "oversteek", "hek": "hek", "dijk": "oprit"}
+SECTION_MARGIN_M = {"water": 0.5, "weg": 1.5, "hek": 2.0, "dijk": 1.0}
+ROAD_ALONG_M = 15.0              # langer over de rijbaan dan dit = een stuk `weg` (langs de weg), geen oversteek
+
+
+def suggest_sections(world, line_xy: list, width_m: float, sections_xy: list | None = None,
+                     lane_id: str | None = None) -> dict:
+    """Stukken voor een rijpad (lijn in lokale meters): waar hij een sloot, weg, hek of dijk kruist, en losse
+    doorgangen (dam, hek, ...) die al op die lijn liggen en dus een stuk van het rijpad kunnen worden.
+
+    Geeft {"sections": [{"kind", "from": [x, y], "to": [x, y], "width_m", "max_speed_kmh", "confirm", "name",
+    "reason"}], "absorb": [ids van losse doorgangen die het rijpad overneemt]}. Niets wordt bewaard.
+    `sections_xy`: stukken die er al zijn ([[x, y], [x, y]] per stuk); daar komt geen voorstel bij.
+    """
+    pts = dedupe([(float(q[0]), float(q[1])) for q in line_xy])
+    if len(pts) < 2:
+        return {"sections": [], "absorb": []}
+    line = LineString(pts)
+    taken = []
+    for a, b in sections_xy or []:
+        s0, s1 = sorted((line.project(Point(a)), line.project(Point(b))))
+        taken.append((s0, s1))
+
+    def free(s0, s1):
+        return not any(s0 < t1 and t0 < s1 for t0, t1 in taken)
+
+    out, absorb = [], []
+    # 1. Losse doorgangen op de lijn: het rijpad neemt ze over (zelfde soort, breedte, snelheid, vrijgave)
+    for p in world.passages:
+        if is_lane(p) or len(p.xy) < 2 or p.id == lane_id:
+            continue
+        reach = max(p.width_m, width_m) / 2.0 + 1.0
+        if not all(line.distance(Point(q)) <= reach for q in p.xy):
+            continue
+        s0, s1 = sorted(line.project(Point(q)) for q in (p.xy[0], p.xy[-1]))
+        if s1 - s0 < 0.5:
+            continue
+        absorb.append(p.id)
+        if free(s0, s1):
+            a, b = line.interpolate(s0), line.interpolate(s1)
+            out.append({"kind": p.kind if p.kind in ("dam", "duiker", "brug", "hek", "oversteek", "oprit") else "dam",
+                        "from": [round(a.x, 3), round(a.y, 3)], "to": [round(b.x, 3), round(b.y, 3)],
+                        "width_m": min(p.width_m, width_m), "max_speed_kmh": p.max_speed_kmh,
+                        "confirm": bool(p.confirm), "name": p.name or "",
+                        "reason": f"losse doorgang {p.name or p.id} ligt op dit rijpad"})
+            taken.append((s0, s1))
+    # 2. Waar de lijn een gevaar kruist dat een doorgang nodig heeft
+    for h in hazards(world, cut=False):
+        if h.kind not in SECTION_FOR or not h.geom.intersects(line):
+            continue
+        hit = h.geom.intersection(line)
+        for g in getattr(hit, "geoms", [hit]):
+            if g.is_empty or g.geom_type not in ("LineString", "Point"):
+                continue
+            cs = list(g.coords)
+            m = SECTION_MARGIN_M[h.kind]
+            s0 = max(0.0, min(line.project(Point(c)) for c in cs) - m)
+            s1 = min(line.length, max(line.project(Point(c)) for c in cs) + m)
+            if s1 - s0 < 0.5 or not free(s0, s1):
+                continue
+            kind = SECTION_FOR[h.kind]
+            if kind == "oversteek" and s1 - s0 > ROAD_ALONG_M:
+                kind = "weg"                                     # niet dwars over, maar een stuk over de weg
+            a, b = line.interpolate(s0), line.interpolate(s1)
+            out.append({"kind": kind, "from": [round(a.x, 3), round(a.y, 3)], "to": [round(b.x, 3), round(b.y, 3)],
+                        "width_m": round(min(width_m, 3.0), 2), "max_speed_kmh": 1.5 if kind not in ("oversteek", "weg") else 2.0,
+                        "confirm": kind in ("oversteek", "weg"), "name": "",
+                        "reason": f"kruist {h.label}{' ' + h.name if h.name and h.name != h.label else ''}"})
+            taken.append((s0, s1))
+    out.sort(key=lambda d: line.project(Point(d["from"])))
+    return {"sections": out, "absorb": absorb}
