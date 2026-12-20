@@ -3,7 +3,7 @@
   .venv\\Scripts\\python tools\\render_field_plan.py example zuidkavel out.svg [instellingen als json]
 
 Kleuren: perceel grijs, toegestaan gebied lichtgroen, rand per soort (sloot blauw, weg zwart, hek bruin, erf grijs,
-buurperceel geel, open groen), rondjes blauw, banen groen, bochten oranje, overgangen paars, gemist rood.
+buurperceel geel, open groen), rondjes blauw, banen groen, bochten oranje, overgangen paars, achteruit roze, gemist rood.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from openagbot_fieldsim.world.model import load_world  # noqa: E402
 
 EDGE = {"water": "#2f7fd6", "weg": "#222", "verhard": "#888", "hek": "#8a5a2b", "gebouw": "#c0392b",
         "boom": "#2e7d32", "perceel": "#e0b000", "open": "#6ab04c"}
-SEG = {"rondje": "#1f5fbf", "baan": "#2e8b3a", "bocht": "#f08c00", "overgang": "#8e44ad", "aanrijden": "#555"}
+SEG = {"rondje": "#1f5fbf", "baan": "#2e8b3a", "bocht": "#f08c00", "overgang": "#8e44ad", "aanrijden": "#555",
+       "keren": "#f08c00", "achteruit": "#e0006b"}
 
 
 def svg(view: dict, field_xy, size=1100) -> str:

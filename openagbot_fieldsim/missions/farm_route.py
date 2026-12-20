@@ -1247,7 +1247,7 @@ def to_veldmissie_farm(plan: dict, world) -> dict:
                "punten": [ll(p) for p in pts], "koers_deg": [round(_compass(p[2]), 2) for p in pts]}
         if not sg.ok:
             seg["veilig"] = False
-        for k in ("veld", "doorgang", "bevestigen"):
+        for k in ("veld", "doorgang", "bevestigen", "richting"):
             if sg.meta.get(k) is not None:
                 seg[k] = sg.meta[k]
         segs.append(seg)

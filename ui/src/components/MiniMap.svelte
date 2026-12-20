@@ -97,7 +97,7 @@ import { onMount } from 'svelte';
     }
     if (mission?.kind === 'veldmissie') {
       const segCol = { rondje: '#4d9eff', baan: 'rgba(255,255,255,0.75)', bocht: '#ff9f26', overgang: '#c873ff',
-        transport: '#40e6d9', doorgang: '#b9e34a' };
+        transport: '#40e6d9', doorgang: '#b9e34a', keren: '#ff9f26', achteruit: '#ff5fa8' };
       for (const poly of mission.allowed) poly[0] && (() => {
         ctx.setLineDash([3, 3]);
         ctx.beginPath();

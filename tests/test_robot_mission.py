@@ -241,3 +241,47 @@ def test_mission_follower_drives_stops_and_resumes(sim_app):
     m = sim_app.agbot_request("/api/missie/live")["missie"]
     assert m["state"] == "RIJDEN" and m["s_m"] > s_stop + 3.0
     sim_app.agbot_request("/api/stop", {})
+
+
+@pytest.mark.integration
+def test_mission_follower_reverses_into_corners(sim_app):
+    """Heel veld, overlap mag: de missievolger rijdt de hoek in, steekt achteruit terug en weer achteruit de volgende
+    kant in, en stopt op elk keerpunt voor hij van richting wisselt."""
+    from shapely.geometry import LineString, Point
+    from openagbot_fieldsim.agbot import robot_link
+    from openagbot_fieldsim.missions.field_plan import plan_field, to_veldmissie
+    sim = sim_app.sim
+    sim.paused = False
+    sim_app.agbot_request("/api/stop", {})
+    plan = plan_field(sim.world, "testveld", {"headland_rounds": 1, "allow_overlap": True}, sim.params)
+    assert plan["stats"]["reverse_n"] >= 4 and all(sg.ok for sg in plan["segments"])
+    sent = sim_app.send_to_agbot("hoeken", to_veldmissie(plan, sim.world, "Testveld"), None)
+    assert sent["mission"]["afgekeurd"] is None and sent["mission"]["achteruit"] == plan["stats"]["reverse_n"]
+
+    segs = plan["segments"]
+    x0, y0, th = segs[0].pts[0]
+    h = (90.0 - math.degrees(th)) % 360.0
+    sim.reset_pose(x0 - 2.0 * math.sin(math.radians(h)), y0 - 2.0 * math.cos(math.radians(h)), h)
+    time.sleep(1.0)
+    robot_link.start_mission(sim_app.agbot.url, "hoeken")
+    lines = [LineString([(p[0], p[1]) for p in sg.pts]) for sg in segs]
+    dev_rev, reversed_v, states = [], 0.0, set()
+    end = time.time() + 240
+    m = None
+    while time.time() < end:
+        time.sleep(0.2)
+        m = sim_app.agbot_request("/api/missie/live")["missie"]
+        states.add(m["state"])
+        assert m["state"] != "FOUT", m["bericht"]
+        v = sim.vehicle.s
+        if m.get("opgepakt") and segs[m["segment"]].type == "achteruit":
+            dev_rev.append(lines[m["segment"]].distance(Point(v.x, v.y)))
+            reversed_v = min(reversed_v, v.v)
+        if m.get("keerpunten", 0) >= 4 or not m["actief"]:
+            break
+    sim_app.agbot_request("/api/stop", {})
+    assert m["keerpunten"] >= 4, m
+    assert reversed_v < -0.2                               # hij rijdt echt achteruit
+    assert "KEREN" in states
+    assert dev_rev and max(dev_rev) < 0.35, max(dev_rev)
+    assert sim.geofence_alarm is None

@@ -138,3 +138,80 @@ def test_exports(world):
     assert max(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(xy, xy[1:])) <= 25.5
     v = plan_view(p)
     assert v["kind"] == "veldmissie" and v["segments"] and v["edges"]
+
+
+# ---------------------------------------------------------------------------------------- heel veld, overlap mag
+def test_reeds_shepp_reaches_goal_and_never_longer_than_dubins():
+    from openagbot_fieldsim.missions.reeds_shepp import rs_all
+    rnd = random.Random(5)
+    for _ in range(300):
+        a = (rnd.uniform(-10, 10), rnd.uniform(-10, 10), rnd.uniform(-3, 3))
+        b = (rnd.uniform(-10, 10), rnd.uniform(-10, 10), rnd.uniform(-3, 3))
+        paths = rs_all(a, b, 2.5)
+        assert paths and paths[0].length <= dubins_all(a, b, 2.5)[0].length + 1e-6
+        for p in paths[:6]:
+            d, pts = p.pieces(0.2)[-1]
+            x, y, th = pts[-1]
+            assert math.hypot(x - b[0], y - b[1]) < 1e-3
+            assert abs((th - b[2] + math.pi) % (2 * math.pi) - math.pi) < 1e-3
+    # Op de plaats 90 graden draaien kan alleen met achteruit
+    p = rs_all((0, 0, 0), (0, 0, -math.pi / 2), 2.5)[0]
+    assert p.cusps >= 1 and p.reverse_length > 0
+
+
+@pytest.mark.parametrize("field_id", ["driehoek", "achterkamp"])
+def test_whole_field_covers_corners_with_reverse(world, field_id):
+    normal = plan_field(world, field_id, {"headland_rounds": 2})
+    whole = plan_field(world, field_id, {"headland_rounds": 2, "allow_overlap": True})
+    st0, st1 = normal["stats"], whole["stats"]
+    assert st1["missed_m2"] < 0.4 * st0["missed_m2"]                 # hoeken worden ingestoken
+    assert st1["reverse_n"] >= 4 and st0["reverse_n"] == 0
+    assert all(sg.ok for sg in whole["segments"]) and whole["safety"]["ok"]
+    assert st1["worked_outside_allowed_m2"] < 0.5
+    for sg in whole["segments"]:
+        if sg.type in ("keren", "achteruit"):
+            assert sg.implement == "omhoog"
+    # Segmenten sluiten op elkaar aan, ook rond de keerpunten
+    for s0, s1 in zip(whole["segments"], whole["segments"][1:]):
+        assert math.hypot(s0.pts[-1][0] - s1.pts[0][0], s0.pts[-1][1] - s1.pts[0][1]) < 0.05, (s0.label, s1.label)
+
+
+def test_whole_field_mission_export(world):
+    from openagbot_fieldsim.missions.field_plan import has_reverse, waypoints_or_none
+    plan = plan_field(world, "driehoek", {"headland_rounds": 1, "allow_overlap": True})
+    m = to_veldmissie(plan, world, "Driehoek")
+    rev = [sg for sg in m["segmenten"] if sg["type"] == "achteruit"]
+    assert rev and all(sg["richting"] == "achteruit" for sg in rev)
+    assert all("richting" not in sg for sg in m["segmenten"] if sg["type"] != "achteruit")
+    assert has_reverse(plan) and waypoints_or_none(plan, world) is None
+    with pytest.raises(ValueError, match="achteruit"):
+        to_waypoints(plan, world)
+    # Elke manoeuvre: de omtrek van de robot (neus, werktuig als balk) blijft binnen het veld
+    from openagbot_fieldsim.missions.field_plan import FieldPlanner, PlanSettings
+    fp = FieldPlanner(world, "driehoek", PlanSettings(allow_overlap=True), plan["turn_radius_m"])
+    for sg in plan["segments"]:
+        if sg.type in ("keren", "achteruit"):
+            assert fp._fits_fp(sg.pts), sg.label
+
+
+def test_whole_field_skips_corridor_outside_fence(world):
+    # Weide heeft een hek rondom vlak binnen de perceelsrand: daar mag het scherpe rondje niet in gaan zitten
+    plan = plan_field(world, "weide", {"allow_overlap": True})
+    assert all(sg.ok for sg in plan["segments"])
+
+
+@pytest.mark.parametrize("field_id", ["driehoek", "achterkamp", "lange_akker", "weide"])
+def test_efficient_never_slower_and_drivable(world, field_id):
+    normal = plan_field(world, field_id, {})
+    eff = plan_field(world, field_id, {"efficient": True})
+    assert eff["stats"]["time_min"] <= normal["stats"]["time_min"] + 0.2
+    assert eff["settings"]["efficient"] and eff["settings"]["min_swath_m"] > 2.0
+    assert all(sg.ok for sg in eff["segments"]) and eff["stats"]["reverse_n"] == 0
+    for s0, s1 in zip(eff["segments"], eff["segments"][1:]):
+        assert math.hypot(s0.pts[-1][0] - s1.pts[0][0], s0.pts[-1][1] - s1.pts[0][1]) < 0.05, (s0.label, s1.label)
+
+
+def test_efficient_and_whole_field_whole_field_wins(world):
+    plan = plan_field(world, "driehoek", {"headland_rounds": 1, "efficient": True, "allow_overlap": True})
+    assert not plan["settings"]["efficient"] and plan["settings"]["min_swath_m"] == 2.0
+    assert plan["stats"]["reverse_n"] > 0

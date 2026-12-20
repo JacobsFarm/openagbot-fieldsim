@@ -22,7 +22,7 @@ import { onMount } from 'svelte';
     amber: '#ffb23e', red: '#ff5a4d', blue: '#4fb3ff', line: 'rgba(255,255,255,0.55)',
   };
   const segCol = { rondje: '#4fb3ff', baan: C.line, bocht: 'rgba(255,255,255,0.28)', overgang: 'rgba(255,255,255,0.28)',
-    transport: 'rgba(64,230,217,0.7)', doorgang: C.accent };
+    keren: 'rgba(255,255,255,0.28)', achteruit: '#ff5fa8', transport: 'rgba(64,230,217,0.7)', doorgang: C.accent };
   const NICE = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
 
   const tx = (x) => w / 2 + (x - cx) * s;
@@ -162,7 +162,9 @@ import { onMount } from 'svelte';
       for (const sg of mission.segments ?? []) {
         line(ctx, sg.pts);
         ctx.strokeStyle = sg.ok ? segCol[sg.type] ?? C.line : C.red;
-        ctx.lineWidth = sg.ok ? 1 : 2.4; ctx.stroke();
+        if (sg.type === 'achteruit') ctx.setLineDash([4, 3]);
+        ctx.lineWidth = sg.ok ? (sg.type === 'achteruit' ? 1.6 : 1) : 2.4; ctx.stroke();
+        ctx.setLineDash([]);
       }
     } else if (mission?.swaths) {
       const ww = (mission.entry?.werkbreedte_m ?? 0) * s;

@@ -576,7 +576,8 @@ export class World3D {
   // Veldmissie: toegestaan gebied (stippel), randen per soort, rondjes/banen/bochten/overgangen in eigen kleur
   _setFieldMission(plan) {
     const segColor = { rondje: [0.30, 0.62, 1.0], baan: [1.0, 1.0, 1.0], bocht: [1.0, 0.62, 0.15],
-      overgang: [0.78, 0.45, 1.0], transport: [0.25, 0.9, 0.85], doorgang: [0.72, 0.89, 0.29] };
+      overgang: [0.78, 0.45, 1.0], keren: [1.0, 0.62, 0.15], achteruit: [1.0, 0.37, 0.66], transport: [0.25, 0.9, 0.85],
+      doorgang: [0.72, 0.89, 0.29] };
     const edgeColor = { water: [0.2, 0.55, 1.0], weg: [0.15, 0.15, 0.15], verhard: [0.6, 0.6, 0.6],
       hek: [0.62, 0.38, 0.18], gebouw: [0.85, 0.2, 0.2], boom: [0.2, 0.6, 0.25], perceel: [1.0, 0.82, 0.1],
       open: [0.55, 0.85, 0.35] };

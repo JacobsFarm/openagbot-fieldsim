@@ -15,13 +15,15 @@
   const DEFAULTS = {
     width: 3.0, rounds: 3, speed: 3.0,                        // simpel
     overlap: 0.15, maxOverlap: 100, order: 'eerst', direction: 'rechts', autoHeading: true, heading: 0,
-    pattern: 'auto', turnSpeed: 2.0, straight: true, straightM: 1.0,
+    pattern: 'auto', turnSpeed: 2.0, straight: true, straightM: 1.0, goal: 'normaal', reverseSpeed: 1.5,
     water: 1.0, road: 1.0, fence: 0.6, building: 1.5, dikeMode: '',
     transport: 3.0, transportWidth: 1.2, routePref: 'verhard',
     abHeadland: 8.0, abSkip: 1,
   };
   let advanced = $state(!!stored.advanced);
   let s = $state({ ...DEFAULTS, ...(stored.settings ?? {}) });
+  if (stored.settings?.wholeField && !stored.settings?.goal) s.goal = 'heel';     // oude instelling (vinkje)
+  delete s.wholeField;
   let date = $state(today());                                  // nesten: altijd de dag van rijden, niet opslaan
   let kind = $state('veld');                                   // veld | ab (alleen geavanceerd)
   let driveMode = $state('missie');                            // missievolger | waypoints (oud)
@@ -176,6 +178,7 @@
       route_pref: s.routePref,
       clearance: { water: s.water, weg: s.road, hek: s.fence, gebouw: s.building }, date, dike_mode: s.dikeMode || null,
       headland_straight: s.straight, headland_straighten_m: s.straightM,
+      allow_overlap: s.goal === 'heel', efficient: s.goal === 'efficient', reverse_speed_kmh: s.reverseSpeed,
     };
   }
   // Alles wat de route verandert; anders dan bij het plannen = opnieuw plannen voor het rijden
@@ -443,6 +446,14 @@
           <label>overslaan<input type="number" min="0" max="6" step="1" bind:value={s.abSkip} /></label>
         {/if}
       </div>
+      {#if effKind !== 'ab'}
+        <label class="block" title="normaal: alles bewerken zonder achteruit. Heel veld: voor werk waarbij dubbel over een stuk geen kwaad doet (spotspuit of camera die weet waar hij al was, maaien): in hoeken insteken en achteruit terugsteken, K-bochten in punten. Efficiënt: tijd boven dekking: korte baantjes, een laatste baan die grotendeels dubbel ligt en vakken of puntjes die meer rijden dan werk kosten vallen weg; een veld dat in delen uiteenvalt wordt deel voor deel afgemaakt.">doel
+          <select bind:value={s.goal}>
+            <option value="normaal">normaal</option>
+            <option value="heel">heel veld, overlap mag (achteruit in hoeken en punten)</option>
+            <option value="efficient">efficiënt, stukjes missen mag</option>
+          </select></label>
+      {/if}
 
       {#if !advanced && single && starts.length}
         <label class="block">startpunt
@@ -481,6 +492,8 @@
             </select>
           </label>
           <label>bochtsnelheid (km/h)<input type="number" min="1.4" max="5.6" step="0.1" bind:value={s.turnSpeed} /></label>
+          <label title="Snelheid achteruit bij hoek steken en K-bochten (alleen met 'heel veld, overlap mag')">achteruit (km/h)
+            <input type="number" min="0.5" max="3" step="0.1" bind:value={s.reverseSpeed} disabled={s.goal !== 'heel'} /></label>
           <label title="Rondje 2 en verder recht: alleen het buitenste volgt de rand; bochtjes kleiner dan dit worden rechtgetrokken">rondje 2+ recht tot (m)
             <span class="row"><input type="checkbox" bind:checked={s.straight} disabled={s.rounds < 2} />
               <input type="number" min="0.2" max="3" step="0.1" bind:value={s.straightM} disabled={!s.straight || s.rounds < 2} /></span>
@@ -610,6 +623,7 @@
               <span><b>{stats.coverage_allowed_pct}%</b> bewerkt van wat mag · {(stats.field_m2 / 1e4).toFixed(2)} ha perceel</span>
               <span>{plan.rounds} rondjes · banen {plan.swath_heading_deg ?? '-'}° · {plan.cells.length} {plan.cells.length === 1 ? 'vak' : 'vakken'}
                 · draaicirkel {plan.turn_radius_m} m · overlap {stats.overlap_pct}%</span>
+              {#if stats.reverse_n || s.goal !== 'normaal'}<span>{#if stats.reverse_n}{stats.reverse_n}× achteruit ({stats.reverse_m} m) · {/if}{stats.missed_m2} m² blijft liggen · {stats.time_min} min</span>{/if}
               {#if plan.start_point}<span>begint bij <b>{startLabel(plan.start_point)}</b>{plan.start_point.auto ? ' (dichtst bij de robot)' : ''}</span>{/if}
             {:else}
               <span>{stats.passages} doorgangen · {(stats.transport_m / 1000).toFixed(2)} km transport</span>

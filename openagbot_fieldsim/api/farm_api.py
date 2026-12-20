@@ -30,7 +30,8 @@ from pydantic import BaseModel
 from openagbot_fieldsim.agbot import robot_link
 from openagbot_fieldsim.missions.farm_route import (FarmGraph, farm_view, plan_farm, plan_goto, suggest_passages,
                                                      to_veldmissie_farm)
-from openagbot_fieldsim.missions.field_plan import PlanSettings, _poly_json, to_waypoints
+from openagbot_fieldsim.missions.field_plan import (REVERSE_ONLY_MISSION, PlanSettings, _poly_json, to_waypoints,
+                                                    waypoints_or_none)
 from openagbot_fieldsim.missions.safety import check_path, hazards
 
 
@@ -185,7 +186,10 @@ def register(app: FastAPI, sim_app) -> None:
 
     @app.get("/api/farm/waypoints.json")
     def download_waypoints():
-        data = json.dumps(to_waypoints(last()["plan"], world()), indent=1).encode("utf-8")
+        try:
+            data = json.dumps(to_waypoints(last()["plan"], world()), indent=1).encode("utf-8")
+        except ValueError as e:
+            raise HTTPException(409, str(e))
         return Response(data, media_type="application/json",
                         headers={"Content-Disposition": 'attachment; filename="waypoints_boerderij.json"'})
 
@@ -193,7 +197,9 @@ def register(app: FastAPI, sim_app) -> None:
     def drive(body: FarmDriveBody):
         c = last()
         refuse_unsafe(c["plan"], body.force)
-        wps = to_waypoints(c["plan"], world())
+        wps = waypoints_or_none(c["plan"], world())
+        if wps is None and body.force:
+            raise HTTPException(409, REVERSE_ONLY_MISSION)
         name = mission_name(c["plan"])
         try:
             sent = sim_app.send_to_agbot(name, None if body.force else to_veldmissie_farm(c["plan"], world()), wps)
@@ -208,6 +214,8 @@ def register(app: FastAPI, sim_app) -> None:
                 sim_app.sim.vehicle.s.stuck = None
                 time.sleep(0.6)
         mode = "waypoints" if (body.mode != "missie" or body.force or sent.get("old_software")) else "missie"
+        if mode == "waypoints" and wps is None:
+            raise HTTPException(409, REVERSE_ONLY_MISSION)
         try:
             if mode == "missie":
                 r = robot_link.start_mission(sim_app.agbot.url, name, max_kmh=body.speed_kmh)
@@ -219,7 +227,7 @@ def register(app: FastAPI, sim_app) -> None:
             raise HTTPException(409, f"de robot start de missie niet: {e}")
         except Exception as e:
             raise HTTPException(502, f"OpenAgbot antwoordt niet: {e}")
-        return {"status": "started", "mode": mode, "mission": name, "waypoints": len(wps), "agbot": r}
+        return {"status": "started", "mode": mode, "mission": name, "waypoints": len(wps or []), "agbot": r}
 
     def robot_url(body: RobotBody) -> str:
         url = body.robot_url.rstrip("/")
@@ -233,13 +241,13 @@ def register(app: FastAPI, sim_app) -> None:
         c = last()
         refuse_unsafe(c["plan"], False)
         url = robot_url(body)
-        wps = to_waypoints(c["plan"], world())
+        wps = waypoints_or_none(c["plan"], world())
         try:
             sent = robot_link.send(url, sim_app.kaart(), mission_name(c["plan"]), to_veldmissie_farm(c["plan"], world()),
                                    wps)
         except Exception as e:
             raise HTTPException(502, f"robot op {url} niet bereikbaar of weigert: {e}")
-        return {"status": "ok", "sent": len(wps), "robot_has": sent.get("waypoints"), "mission": mission_name(c["plan"]),
+        return {"status": "ok", "sent": len(wps or []), "robot_has": sent.get("waypoints"), "mission": mission_name(c["plan"]),
                 "kaart": sent.get("kaart"), "old_software": sent["old_software"], "at": time.strftime("%H:%M:%S")}
 
     @app.get("/api/safety/kaart.json")

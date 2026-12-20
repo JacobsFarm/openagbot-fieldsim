@@ -167,15 +167,18 @@ def world_bounds(world):
 
 # ---------------------------------------------------------------------------------------------------- vooraf
 def check_path(world, pts, half_width_m: float, date=None, mission_dike_mode: str | None = None,
-               levels=(STOP,)) -> list[dict]:
-    """Route (punten x, y) met de breedte van robot/werktuig tegen de gevaren. Geeft de overtredingen."""
+               levels=(STOP,), swept=None) -> list[dict]:
+    """Route (punten x, y) met de breedte van robot/werktuig tegen de gevaren. Geeft de overtredingen.
+    `swept`: het bestreken vlak als de planner dat zelf uitrekent (met de echte omtrek van de robot); anders een
+    cirkel met de halve breedte rond het regelpunt."""
     line_pts = [(p[0], p[1]) for p in pts]
     if len(line_pts) < 2:
         return []
     line = LineString(line_pts)
     if line.length < 1e-6:
         return []
-    swept = line.buffer(max(0.05, half_width_m), cap_style="round", join_style="round")
+    if swept is None:
+        swept = line.buffer(max(0.05, half_width_m), cap_style="round", join_style="round")
     hz, tree = _tree(world, date, mission_dike_mode)
     out = []
     if tree is not None:
@@ -197,11 +200,14 @@ def check_path(world, pts, half_width_m: float, date=None, mission_dike_mode: st
     return out
 
 
-def precheck_segments(world, segments, half_width_m: float, date=None, mission_dike_mode: str | None = None) -> dict:
-    """Alle segmenten van een missie controleren; een afgekeurd segment krijgt ok = False (rood in de UI)."""
+def precheck_segments(world, segments, half_width_m: float, date=None, mission_dike_mode: str | None = None,
+                      swept_fn=None) -> dict:
+    """Alle segmenten van een missie controleren; een afgekeurd segment krijgt ok = False (rood in de UI).
+    `swept_fn(punten)`: bestreken vlak met de echte omtrek (planner met 'heel veld, overlap mag')."""
     violations = []
     for i, sg in enumerate(segments):
-        found = check_path(world, sg.pts, half_width_m, date, mission_dike_mode)
+        swept = swept_fn(sg.pts) if swept_fn is not None and len(sg.pts) >= 2 else None
+        found = check_path(world, sg.pts, half_width_m, date, mission_dike_mode, swept=swept)
         if found:
             sg.ok = False
             sg.meta["reden"] = ", ".join(sorted({f"{v['label']}{' ' + v['name'] if v['name'] else ''}" for v in found}))
