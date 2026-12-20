@@ -28,7 +28,8 @@ from shapely import prepare
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.ops import unary_union
 
-from openagbot_fieldsim.missions.boundary import FieldArea, edge_summary, effective_clearance, field_area
+from openagbot_fieldsim.missions.boundary import (FieldArea, edge_summary, effective_clearance, field_area,
+                                                 world_obstacles)
 from openagbot_fieldsim.missions.dubins import dubins_all
 
 FORMAT = "openagbot.veldmissie"
@@ -205,6 +206,7 @@ class FieldPlanner:
             # Een uitgesneden zone geeft nieuwe scherpe hoeken: de mitre-krimp van het grotere rijgebied kan daar net
             # krapper uitvallen dan die van het werkgebied, waar rondje 1 op ligt. Wat in het werkgebied past, past.
             self.drive = unary_union([self.drive, self.allowed.buffer(-(self.half - 0.05), join_style="mitre")])
+        self.edge = self._headland_edge()                 # rand waar de kopakker langs loopt
         self.crop = None                                  # nog niet bewerkt gewas (voor overgangen)
         self._fit_cache: dict = {}
         self.drive_ok = self.drive.buffer(0.1)            # 10 cm speling: rondje 1 ligt precies op de rand
@@ -213,6 +215,21 @@ class FieldPlanner:
         prepare(self.allowed_ok)
 
     # ------------------------------------------------------------------ kopakker
+    def _headland_edge(self):
+        """Het werkgebied zonder de gaten van verboden gebieden. Een verboden gebied midden in het veld is geen
+        veldrand: de kopakker loopt er niet omheen, de banen stoppen ervoor."""
+        if not self.allowed.interiors:
+            return self.allowed
+        banned = [o.geom for o in world_obstacles(self.world, self.area.field_poly, date=self.s.date,
+                                                  mission_dike_mode=self.s.dike_mode) if o.kind == "verboden"]
+        if not banned:
+            return self.allowed
+        banned = unary_union(banned)
+        keep = [r for r in self.allowed.interiors if not Polygon(r).intersects(banned)]
+        if len(keep) == len(self.allowed.interiors):
+            return self.allowed
+        return Polygon(self.allowed.exterior, keep)
+
     def headland_rings(self) -> list[list[list[tuple[float, float]]]]:
         """Per rondje k de ringen (meer dan een als het veld op een smalle hals in delen uiteenvalt)."""
         rings = []
@@ -222,7 +239,7 @@ class FieldPlanner:
             off = self.half + k * self.w_eff
             # Rondje 1 volgt de echte rand; vanaf rondje 2 de rechtgetrokken rand, zodat een bochtje langs de sloot
             # maar door één werkgang loopt en niet door alle rondjes
-            base = self.allowed if k == 0 else self.straight_edge()
+            base = self.edge if k == 0 else self.straight_edge()
             eroded = base.buffer(-(off + self.R), join_style="round")
             g = None
             if not eroded.is_empty:
@@ -243,19 +260,19 @@ class FieldPlanner:
         slingerende rondje ernaast dus hooguit zoveel, en laat nooit een strook liggen."""
         if self._straight is None:
             t = min(float(self.s.headland_straighten_m), 0.35 * self.w_eff) if self.s.headland_straight else 0.0
-            g = self.allowed
+            g = self.edge
             if t > 0.05:
-                g = self.allowed.buffer(t / 2.0, join_style="mitre", mitre_limit=2.0).simplify(t / 2.0)
+                g = self.edge.buffer(t / 2.0, join_style="mitre", mitre_limit=2.0).simplify(t / 2.0)
                 if not g.is_valid:
                     g = g.buffer(0)
-                g = _parts(g)[0] if _parts(g) else self.allowed
+                g = _parts(g)[0] if _parts(g) else self.edge
             self._straight = g
         return self._straight
 
     def travel_rings(self):
         """Zonder kopakkerrondjes: een rijring op een halve breedte van de rand, alleen om tussen vakken te rijden."""
         cw = self.s.round_direction != "links"
-        eroded = self.allowed.buffer(-(self.half + self.R), join_style="round")
+        eroded = self.edge.buffer(-(self.half + self.R), join_style="round")
         parts = _parts(eroded.buffer(self.R, join_style="round").intersection(
             self.allowed.buffer(-self.half + 0.01, join_style="mitre")) if not eroded.is_empty else None,
             4.0 * self.R * self.R)
@@ -266,7 +283,7 @@ class FieldPlanner:
         """Het hart (kan uit meer delen bestaan): Polygon, MultiPolygon of None."""
         if n_rounds > 0:
             worked = self.half + (n_rounds - 1) * self.w_eff + self.w / 2.0     # binnenrand bewerkte kopakker
-            base = self.allowed if n_rounds == 1 else self.straight_edge()      # zelfde rand als het binnenste rondje
+            base = self.edge if n_rounds == 1 else self.straight_edge()         # zelfde rand als het binnenste rondje
             g = base.buffer(-(worked - self.s.overlap_m), join_style="mitre").intersection(
                 self.allowed.buffer(-self.half, join_style="mitre"))
         else:
@@ -363,7 +380,8 @@ class FieldPlanner:
         ext = self.w / 2.0 if self.s.swath_extend_m is None else self.s.swath_extend_m
         if n_rounds == 0:
             return core.intersection(self.drive)          # middenlijn op een halve breedte van de rand
-        return core.buffer(ext, join_style="mitre").intersection(self.drive_ok)
+        # 1 cm binnen drive_ok: een baaneinde precies op de rand keurt _fits door afronding af
+        return core.buffer(ext, join_style="mitre").intersection(self.drive.buffer(0.09))
 
     def best_heading(self, core: Polygon, n_rounds: int) -> float:
         if self.s.swath_heading_deg is not None:
