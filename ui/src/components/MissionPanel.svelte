@@ -212,6 +212,57 @@
     }
   }
 
+  // ------------------------------------------------------------------ missies vergelijken en kiezen
+  const GOALS = { normaal: 'normaal', heel: 'heel veld', efficient: 'efficiënt' };
+  let variants = $state.raw([]);                               // [{ goal, rounds, state: wacht|rekent|klaar|fout, r, error }]
+  let variantsKey = $state('');
+  let comparing = $state(false);
+  let compareRun = 0;
+  // Alles behalve doel en rondjes: verandert dat, dan kloppen de cijfers in de tabel niet meer
+  const baseKey = $derived.by(() => {
+    const { allow_overlap, efficient, headland_rounds, swath_heading_deg, ...rest } = apiSettings();
+    return JSON.stringify([queue[0], startId, rest, s.autoHeading ? null : s.heading]);
+  });
+  const done = $derived(variants.filter((v) => v.state === 'klaar' && v.r.drivable));
+  const fastest = $derived(done.length > 1 ? done.reduce((a, b) => (b.r.time_min < a.r.time_min ? b : a)) : null);
+  const cleanest = $derived(done.length > 1 ? done.reduce((a, b) => (b.r.missed_m2 < a.r.missed_m2 ? b : a)) : null);
+
+  async function compare() {
+    if (queue.length !== 1) return;
+    const run = ++compareRun, field = queue[0], start = startId || null, r0 = Number(s.rounds);
+    const todo = [['normaal', r0], ['efficient', r0], ['heel', r0]];
+    for (const r of [r0 - 1, r0 + 1]) if (r >= 1 && r <= 8) todo.push([s.goal, r]);
+    const base = apiSettings();
+    variantsKey = baseKey;
+    comparing = true;
+    variants = todo.map(([goal, rounds]) => ({ goal, rounds, state: 'wacht' }));
+    const set = (i, v) => { variants = variants.map((x, j) => (j === i ? { ...x, ...v } : x)); };
+    for (let i = 0; i < todo.length; i++) {
+      if (run !== compareRun) return;
+      const [goal, rounds] = todo[i];
+      set(i, { state: 'rekent' });
+      try {
+        const r = await post('/api/fieldmission/try', { field, start_point: start, settings: { ...base,
+          headland_rounds: rounds, allow_overlap: goal === 'heel', efficient: goal === 'efficient' } });
+        if (run !== compareRun) return;
+        set(i, { state: 'klaar', r });
+      } catch (e) {
+        if (run !== compareRun) return;
+        set(i, { state: 'fout', error: errorText(e) });
+      }
+    }
+    comparing = false;
+  }
+  function stopCompare() { compareRun++; comparing = false; variants = variants.filter((v) => v.state === 'klaar'); }
+  async function choose(v) {
+    if (comparing) stopCompare();
+    s.goal = v.goal; s.rounds = v.rounds;
+    await doPlan();
+  }
+  $effect(() => {                                              // ander veld of andere instellingen: tabel weg
+    if (variantsKey && variantsKey !== baseKey) { compareRun++; comparing = false; variants = []; variantsKey = ''; }
+  });
+
   // ------------------------------------------------------------------ losse rit: rijd naar een veld of terug
   async function planRit() {
     if (!gotoTarget) return false;
@@ -374,7 +425,7 @@
           {/each}
         </ol>
         {#if queue.length > 1 && effKind !== 'ab'}
-          <label class="chk"><input type="checkbox" bind:checked={optimize} />volgorde laten kiezen (kortste route)</label>
+          <label class="chk"><input type="checkbox" bind:checked={optimize} />volgorde laten kiezen (kortste missie, met de terugrit)</label>
         {/if}
         {#if effKind === 'ab' && queue.length > 1}<div class="tiny warnc">AB-lijn rijdt alleen het eerste veld.</div>{/if}
       {:else}
@@ -576,6 +627,41 @@
       <button class="danger" onclick={stop} title="Sim-robot stoppen"><Icon name="stop" size={15} />Stop</button>
     </section>
     {#if msg}<div class="msg small" class:badc={msgBad}>{msg}</div>{/if}
+    {#if target === 'veld' && queue.length === 1}
+      <section>
+        <div class="head">
+          <span class="h">Vergelijken</span>
+          <span class="grow"></span>
+          {#if comparing}<button class="ghost small" onclick={stopCompare}>Stoppen</button>
+          {:else}<button class="ghost small" onclick={compare} disabled={busy}
+            title="Rekent dit veld uit met elk doel, en met een rondje minder en meer">{variants.length ? 'Opnieuw' : 'Vergelijk missies'}</button>{/if}
+        </div>
+        {#if variants.length}
+          <table class="cmp num">
+            <thead><tr><th>missie</th><th>tijd</th><th>bewerkt</th><th>blijft liggen</th></tr></thead>
+            <tbody>
+              {#each variants as v}
+                <tr class:on={v.goal === s.goal && v.rounds === Number(s.rounds)}>
+                  <td><button class="link pickv" disabled={v.state !== 'klaar' || !v.r.drivable || busy} onclick={() => choose(v)}
+                    title="Deze missie kiezen en op de kaart tekenen">{GOALS[v.goal]}, {v.rounds} {v.rounds === 1 ? 'rondje' : 'rondjes'}</button>
+                    {#if v === fastest}<span class="tag">snelst</span>{/if}
+                    {#if v === cleanest}<span class="tag">volledigst</span>{/if}</td>
+                  {#if v.state === 'klaar' && v.r.drivable}
+                    <td>{fmtMin(v.r.time_min)}</td><td>{v.r.coverage_allowed_pct.toFixed(1)}%</td><td>{Math.round(v.r.missed_m2)} m²</td>
+                  {:else}
+                    <td colspan="3" class="muted" title={v.error ?? ''}>{v.state === 'klaar' ? 'niet veilig te rijden'
+                      : v.state === 'fout' ? v.error : v.state === 'rekent' ? 'rekent...' : 'wacht'}</td>
+                  {/if}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+          <div class="tiny muted">Klik op een missie om hem te kiezen. Tijd is rijtijd, zonder stops.</div>
+        {:else}
+          <div class="tiny muted">Zet normaal, efficiënt en heel veld naast elkaar: rijtijd en wat er blijft liggen.</div>
+        {/if}
+      </section>
+    {/if}
     {#if stale}<div class="tiny warnc">Instellingen of wachtrij veranderd: rijden plant eerst opnieuw.</div>{/if}
 
     {#if plan && planKind !== 'ab'}
@@ -779,6 +865,14 @@
   .start.on .pick { color: var(--blue); }
   .start button { border: 0; border-radius: 0; min-height: 24px; padding: 2px 8px; font-size: 12px; background: transparent; }
   .start .del { border-left: 1px solid var(--line); color: var(--muted); padding: 2px 7px; }
+
+  .cmp { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .cmp th { text-align: left; font-weight: 400; font-size: 11px; color: var(--muted); padding: 2px 6px 2px 0; }
+  .cmp td { padding: 4px 6px 4px 0; border-top: 1px solid var(--line); vertical-align: baseline; }
+  .cmp tr.on td { background: var(--accent-soft); }
+  .cmp .pickv { font-size: 12.5px; color: var(--ink); text-align: left; }
+  .cmp .pickv:disabled { text-decoration: none; }
+  .tag { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 8px; font-size: 10.5px; background: var(--track); color: var(--green); }
 
   .files { margin: 6px 0 4px; flex-wrap: wrap; }
   .btn { display: inline-block; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 4px; color: inherit;

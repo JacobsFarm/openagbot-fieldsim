@@ -26,6 +26,12 @@
        deel afmaken (rondjes en dan de vakken erin), elk vak in zijn eigen beste richting, korte baantjes en een
        laatste baan die grotendeels dubbel ligt weglaten, en een vak of los binnenrondje overslaan als de bochten en
        de rit erheen meer tijd kosten dan het werk (`min_cell_eff_pct`). Nooit achteruit.
+    8. Varianten (`search`, `plan_best`): de baanrichting komt uit een schatting (lengte plus een vaste bochttijd).
+       Daarom worden de kansrijkste richtingen, en bij meer vakken ook een volgorde die vooruitkijkt, helemaal
+       uitgepland en op de echte rijtijd en dekking vergeleken. Een variant wint alleen als hij beter is en (behalve
+       bij `efficient`) niet meer laat liggen.
+    9. Een stuk waar de robot niet kan komen of keren zonder buiten het gebied te raken, komt niet in de missie (met
+       een waarschuwing). De robot weigert een missie met één onveilig stuk, dus anders is het hele veld onrijdbaar.
 
 Alles in lokale meters (x = oost, y = noord); koersen in kompasgraden (0 = noord, met de klok mee).
 """
@@ -43,7 +49,8 @@ from shapely.ops import unary_union
 
 from openagbot_fieldsim.missions.boundary import (FieldArea, edge_summary, effective_clearance, field_area,
                                                  world_obstacles)
-from openagbot_fieldsim.missions.dubins import dubins_all
+from openagbot_fieldsim.missions.dubins import dubins_all, dubins_shortest
+from openagbot_fieldsim.missions.pathfinder import PathFinder
 from openagbot_fieldsim.missions.reeds_shepp import rs_all
 
 FORMAT = "openagbot.veldmissie"
@@ -93,6 +100,9 @@ class PlanSettings:
     # Efficient, stukjes missen mag (zie 7. bovenaan): tijd boven dekking. Niet samen met allow_overlap (dat wint).
     efficient: bool = False
     min_cell_eff_pct: float = 50.0          # een vak (of binnenrondje) waar minder dan dit % van de rijtijd werk is: overslaan
+    # Zoveel andere baanrichtingen helemaal uitplannen naast de geschatte beste; de beste echte route wint (zie 8.).
+    # 0 = alleen de geschatte beste (sneller plannen).
+    search: int = 3
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "PlanSettings":
@@ -138,41 +148,33 @@ def _ring_coords(poly: Polygon, clockwise: bool) -> list[tuple[float, float]]:
     return pts
 
 
+def _ring_poses(ring: LineString, ss) -> list[tuple[float, float, float]]:
+    """Standen (x, y, theta) op booglengtes `ss` van een gesloten ring, in één keer uitgerekend."""
+    L = ring.length
+    ss = np.asarray(ss, dtype=float)
+    p = shapely.get_coordinates(shapely.line_interpolate_point(ring, np.mod(ss, L)))
+    q = shapely.get_coordinates(shapely.line_interpolate_point(ring, np.mod(ss + 0.3, L)))
+    th = np.arctan2(q[:, 1] - p[:, 1], q[:, 0] - p[:, 0])
+    return list(zip(p[:, 0].tolist(), p[:, 1].tolist(), th.tolist()))
+
+
 def _resample_closed(pts, start_s: float, step: float) -> list[tuple[float, float, float]]:
     """Gesloten ring vanaf booglengte start_s één keer rond, punten om `step` m, met theta."""
     ring = LineString(pts + [pts[0]])
-    L = ring.length
-    n = max(8, int(math.ceil(L / step)))
-    out = []
-    for i in range(n + 1):
-        s = (start_s + L * i / n) % L
-        p = ring.interpolate(s)
-        q = ring.interpolate((s + 0.3) % L)
-        out.append((p.x, p.y, math.atan2(q.y - p.y, q.x - p.x)))
-    return out
+    n = max(8, int(math.ceil(ring.length / step)))
+    return _ring_poses(ring, start_s + ring.length * np.arange(n + 1) / n)
 
 
 def _pose_on_ring(pts, s: float):
-    ring = LineString(pts + [pts[0]])
-    L = ring.length
-    p = ring.interpolate(s % L)
-    q = ring.interpolate((s + 0.3) % L)
-    return (p.x, p.y, math.atan2(q.y - p.y, q.x - p.x))
+    return _ring_poses(LineString(pts + [pts[0]]), [s])[0]
 
 
 def _ring_arc(pts, s0: float, s1: float, step: float):
     """Stuk ring van s0 naar s1 in rijrichting (s1 > s0 na modulo), met theta."""
     ring = LineString(pts + [pts[0]])
-    L = ring.length
-    span = (s1 - s0) % L
+    span = (s1 - s0) % ring.length
     n = max(2, int(math.ceil(span / step)))
-    out = []
-    for i in range(n + 1):
-        s = (s0 + span * i / n) % L
-        p = ring.interpolate(s)
-        q = ring.interpolate((s + 0.3) % L)
-        out.append((p.x, p.y, math.atan2(q.y - p.y, q.x - p.x)))
-    return out
+    return _ring_poses(ring, s0 + span * np.arange(n + 1) / n)
 
 
 def maak_baan_volgorde(aantal_banen: int, banen_overslaan: int = 1) -> list[int]:
@@ -208,6 +210,7 @@ class FieldPlanner:
                  start_xy: tuple[float, float] | None = None, vehicle=None):
         self.world = world
         self.field_id = field_id
+        self.vehicle = vehicle
         self.min_swath_user = float(settings.min_swath_m)
         if settings.efficient and not settings.allow_overlap:
             # Korte baantjes kosten een hele bocht voor een paar meter werk; een laatste baan die bijna helemaal over
@@ -259,13 +262,24 @@ class FieldPlanner:
         self._fp_local = [(wb + 0.25, -side), (wb + 0.25, side), (wb + 0.25, 0.0), (-0.25, -side), (-0.25, side),
                           (wb / 2.0, -side), (wb / 2.0, side)]
         self._fp_local += [(0.0, r) for r in bar] + [(-0.6, r) for r in bar]
+        self._fp_arr = np.array(self._fp_local)
         # 5 cm binnen de rand: de geofence van de robot kijkt nog een remweg (min. 0,3 m) verder, en de slootzone
         # begint 0,3 m (plan_margin) buiten het toegestane gebied
         self.full_fp = self.full.buffer(-0.05)
         prepare(self.full_fp)
+        self.finder = PathFinder(self.drive_ok, turn_radius_m, settings.point_step_m)
+        self._route_cache: dict = {}
+        self._connect_cache: dict = {}
+        self._swept_cache: dict = {}
         self._rs_cache: dict = {}
         self._ring_cache: dict = {}
+        self._soft_rings: set = set()                     # rondjes die (heel veld) toch afgerond gereden worden
         self.skipped: list[str] = []                      # efficient: overgeslagen vakken en binnenrondjes
+        self.unreachable: list[str] = []                  # niet te bereiken zonder buiten het gebied te komen
+        self._base_warnings = list(self.warnings)
+        self._rings_memo = None
+        self._cells_memo: dict = {}                       # baanrichting -> vakken
+        self._heading_scores: list[tuple[float, float]] = []   # (geschatte kosten, richting), beste eerst
 
     # ------------------------------------------------------------------ kopakker
     def _headland_edge(self):
@@ -331,9 +345,33 @@ class FieldPlanner:
             if not parts:
                 self.warnings.append(f"maar {k} van de {self.s.headland_rounds} rondjes passen in dit veld")
                 break
-            tol = 0.15 if self.s.allow_overlap else 0.05
-            rings.append([_ring_coords(g.simplify(tol), clockwise=cw) for g in parts])
+            coords = [_ring_coords(self._simple(g), clockwise=cw) for g in parts]
+            rings.append([self._drivable_ring(r, cw) for r in coords] if self.s.allow_overlap else coords)
         return rings
+
+    def _simple(self, g):
+        """Ring met minder punten; bij heel veld grover (minder knikjes), maar alleen als hij dan nog binnen past."""
+        for tol in ((0.15, 0.1) if self.s.allow_overlap else ()):
+            r = g.simplify(tol)
+            if self.drive_ok.contains(r.exterior):
+                return r
+        return g.simplify(0.05)
+
+    def _drivable_ring(self, ring, clockwise: bool):
+        """Een scherp rondje waarvan een hoek ook met achteruit niet past, wordt een afgerond rondje (zoals zonder
+        overlap): liever een hoekje laten liggen dan een missie die de robot weigert."""
+        if all(item[2] for item in self.ring_round(ring, self.ring_start(ring, 0.0))):
+            return ring
+        for inset in (0.0, 0.05, 0.1, 0.2):                      # de ring zelf ligt soms een paar cm te krap
+            parts = _parts(Polygon(ring).buffer(-self.R - inset, join_style="round")
+                           .buffer(self.R, join_style="round"), 4.0 * self.R * self.R)
+            if not parts:
+                break
+            soft = _ring_coords(max(parts, key=lambda g: g.area).simplify(0.05), clockwise=clockwise)
+            if self._fits([*soft, soft[0]]):
+                self._soft_rings.add(tuple(soft))
+                return soft
+        return ring
 
     def straight_edge(self):
         """De rand van het werkgebied met de kleine bochten eruit (rechte stukken tussen de echte hoeken).
@@ -503,6 +541,7 @@ class FieldPlanner:
             lam = 100.0 / max(1.0, self.s.min_cell_eff_pct)
             L_ref = max(L for _, L, _ in scored)
             scored = [(c + lam * (L_ref - L) / v_work, L, h) for c, L, h in scored]
+        self._heading_scores = sorted((c, h) for c, _, h in scored)
         for cost, _, h in scored:
             if best is None or cost < best[0] - 1e-6:
                 best = (cost, h)
@@ -616,16 +655,34 @@ class FieldPlanner:
     def _fits(self, pts) -> bool:
         return self.drive_ok.contains(LineString([(p[0], p[1]) for p in pts]))
 
-    def connect(self, a, b, prefer_inside: bool = True):
-        """Dubins van stand a naar stand b; (punten, past) - de kortste die binnen het rijgebied blijft."""
-        paths = dubins_all(a, b, self.R)
-        if not paths:
-            return [a, b], False
+    def _first_fit(self, paths, step: float):
+        """Het eerste Dubins-pad dat binnen het rijgebied blijft: (pad, punten) of (None, None). Eerst een paar losse
+        punten: de meeste paden die niet passen vallen daar al af, zonder het hele pad uit te tekenen."""
         for p in paths:
-            pts = p.sample(self.s.point_step_m)
-            if not prefer_inside or self._fits(pts):
-                return pts, True
-        return paths[0].sample(self.s.point_step_m), False
+            if p.length > 10.0:
+                rough = np.array(p.sample(4.0 * step))
+                if not shapely.contains_xy(self.drive_ok, rough[:, 0], rough[:, 1]).all():
+                    continue
+            pts = p.sample(step)
+            if self._fits(pts):
+                return p, pts
+        return None, None
+
+    def connect(self, a, b, max_len: float = math.inf):
+        """Dubins van stand a naar stand b; (punten, past) - de kortste die binnen het rijgebied blijft. Langer dan
+        `max_len` telt niet mee."""
+        key = (*(round(v, 3) for v in a[:3]), *(round(v, 3) for v in b[:3]))
+        hit = self._connect_cache.get(key)
+        if hit is None:
+            paths = dubins_all(a, b, self.R)
+            if not paths:
+                return [a, b], False
+            _, pts = self._first_fit([p for p in paths if p.length <= max_len], self.s.point_step_m)
+            if pts is None and paths[-1].length > max_len:
+                return [a, b], False                             # niet onthouden: zonder grens past er misschien wel een
+            hit = self._connect_cache[key] = (pts, True) if pts is not None else \
+                (paths[0].sample(self.s.point_step_m), False)
+        return list(hit[0]), hit[1]
 
     def turn(self, end_pose, start_pose):
         pts, ok = self.connect(end_pose, start_pose)
@@ -634,13 +691,17 @@ class FieldPlanner:
     # ------------------------------------------------------------------ met achteruit (allow_overlap)
     def _fits_fp(self, pts) -> bool:
         """De hele omtrek van robot en werktuig (balk) binnen het veld, op elk punt van het pad."""
-        xs, ys = [], []
-        for x, y, th in pts:
-            c, s = math.cos(th), math.sin(th)
-            for f, r in self._fp_local:          # f vooruit, r naar links
-                xs.append(x + f * c - r * s)
-                ys.append(y + f * s + r * c)
-        return bool(shapely.contains_xy(self.full_fp, np.array(xs), np.array(ys)).all())
+        P = np.asarray(pts, dtype=float).reshape(-1, 3)
+        # Eerst grof (begin, eind en om de zes punten): de meeste manoeuvres die niet passen vallen daar al af
+        for part in ((P[::6], P[-1:]) if len(P) > 12 else ()):
+            if not self._fp_inside(part):
+                return False
+        return self._fp_inside(P)
+
+    def _fp_inside(self, P) -> bool:
+        c, s = np.cos(P[:, 2:3]), np.sin(P[:, 2:3])
+        f, r = self._fp_arr[:, 0], self._fp_arr[:, 1]            # f vooruit, r naar links
+        return bool(shapely.contains_xy(self.full_fp, P[:, 0:1] + f * c - r * s, P[:, 1:2] + f * s + r * c).all())
 
     def _fp_poly(self, p):
         """Omtrek van robot en werktuig (balk) in stand p, als veelhoek."""
@@ -656,12 +717,16 @@ class FieldPlanner:
     def swept(self, pts):
         """Bestreken vlak van een stuk route met de echte omtrek: de werkstrook (vlakke einden) plus de omtrek op de
         punten (bij lange stukken om de paar meter)."""
+        key = tuple((round(p[0], 3), round(p[1], 3)) for p in pts)     # rondjes zijn in elke variant hetzelfde
+        if key in self._swept_cache:
+            return self._swept_cache[key]
         line = LineString([(p[0], p[1]) for p in pts])
         polys = [line.buffer(self.half, cap_style="flat", join_style="round")] if line.length > 0.05 else []
         every = 1 if len(pts) <= 80 else max(1, len(pts) // 40)
         idx = sorted(set(list(range(0, len(pts), every)) + [len(pts) - 1]))
         polys += [self._fp_poly(pts[i]) for i in idx]
-        return unary_union(polys)
+        self._swept_cache[key] = unary_union(polys)
+        return self._swept_cache[key]
 
     def rs_connect(self, a, b, max_checks: int = 30):
         """Van stand a naar stand b met vooruit EN achteruit (Reeds-Shepp): de goedkoopste die past (achteruit telt
@@ -672,7 +737,10 @@ class FieldPlanner:
         res = None
         if self._fits_fp([a]) and self._fits_fp([b]):
             step = self.s.point_step_m
-            cands = [p.pieces(step) for p in rs_all(a, b, self.R)]
+            cusp = self.s.cusp_cost_m
+            # (kosten, maker van de stukken): de punten pas uitrekenen als hij aan de beurt is
+            cands = [(p.length + 0.5 * p.reverse_length + cusp * p.cusps, lambda p=p: p.pieces(step))
+                     for p in rs_all(a, b, self.R)]
             # 'Insteken en terugsteken' zoals een boer het doet: achteruit terug (u), vooruit de bocht om tot voorbij
             # het begin van de volgende kant (v), en achteruit dat begin in. Zo komt ook die kant tot in de hoek.
             # (Geen Reeds-Shepp-woord: dat begint en eindigt nooit met recht achteruit.)
@@ -684,15 +752,14 @@ class FieldPlanner:
                         continue                                # = gewoon Dubins, die is al geprobeerd
                     pc = (b[0] + v * math.cos(b[2]), b[1] + v * math.sin(b[2]), b[2])
                     for dp in dubins_all(pa, pc, R)[:2]:
-                        pieces = []
-                        if u > 0:
-                            pieces.append((-1, _straight(a, pa, step)))
-                        pieces.append((1, dp.sample(step)))
-                        if v > 0:
-                            pieces.append((-1, _straight(pc, b, step)))
-                        cands.append(pieces)
-            cands.sort(key=lambda pc: self.pieces_cost(pc, self.s.cusp_cost_m))
-            for pieces in cands[:max_checks]:
+                        def make(pa=pa, pc=pc, dp=dp, back=u > 0, end=v > 0):
+                            pieces = [(-1, _straight(a, pa, step))] if back else []
+                            pieces.append((1, dp.sample(step)))
+                            return pieces + [(-1, _straight(pc, b, step))] if end else pieces
+                        cands.append((1.5 * (u + v) + dp.length + cusp * ((u > 0) + (v > 0)), make))
+            cands.sort(key=lambda c: c[0])
+            for _, make_pieces in cands[:max_checks]:
+                pieces = make_pieces()
                 if all(self._fits_fp(pts) for _, pts in pieces):
                     res = (pieces, True)
                     break
@@ -811,15 +878,30 @@ class FieldPlanner:
         return res
 
     def ring_start(self, ring, s0: float) -> float:
-        """Begin van een rondje niet midden in een hoekmanoeuvre: dan net na die hoek."""
+        """Begin van een rondje niet midden in een hoekmanoeuvre: dan een stukje na die hoek. Niet er vlak achter, want
+        daar eindigt het rondje ook, en achteruit in de hoek heeft hij geen ruimte om naar het volgende stuk te keren."""
         rp = self.ring_plan(ring)
         L = rp["L"]
-        for c in rp["corners"]:
-            lo, hi = c["s_in"] - c["d_in"], c["s_out"] + c["d_out"]
-            for off in (-L, 0.0, L):
-                if lo + off - 0.05 < s0 < hi + off + 0.05:
-                    return (hi + 0.05) % L
-        return s0 % L
+
+        def corner_end(v, room=0.05):
+            for c in rp["corners"]:
+                # Begint en eindigt de manoeuvre voorbij de hoek (d < 0), dan ligt het eind op de ring voor het begin
+                ends = (c["s_in"], c["s_out"], c["s_in"] - c["d_in"], c["s_out"] + c["d_out"])
+                lo, hi = min(ends), max(ends)
+                for off in (-L, 0.0, L):
+                    if lo + off - 0.05 < v < hi + off + room:
+                        return hi
+            return None
+
+        away = self.half + 0.5
+        hi = corner_end(s0 % L, away)
+        if hi is None:
+            return s0 % L
+        for extra in (away, 0.5 * away):
+            v = (hi + extra) % L
+            if corner_end(v) is None:
+                return v
+        return (hi + 0.05) % L
 
     def ring_round(self, ring, s0: float):
         """Eén rondje vanaf s0 met de hoekmanoeuvres: [("rand", punten, past) | ("hoek", stukken, past), ...]."""
@@ -827,12 +909,23 @@ class FieldPlanner:
         L = rp["L"]
         line = LineString(list(ring) + [ring[0]])
         step = self.s.point_step_m
+        knots = [0.0]                                    # booglengte van de knikpunten van de ring
+        for p, q in zip(ring, ring[1:]):
+            knots.append(knots[-1] + math.dist(p, q))
 
         def leg(sa, sb):
             if sb - sa < 0.05:
                 return None
             m = max(1, int(math.ceil((sb - sa) / step)))
+            extra: list[float] = []
             ss = [sa + (sb - sa) * i / m for i in range(m + 1)]
+            # De knikpunten zelf erbij: anders snijdt de lijn tussen twee punten net een stukje van de rand af
+            for k in knots:
+                v = sa + (k - sa) % L
+                if v < sb - 0.05 and min(abs(v - ss[int((v - sa) / (sb - sa) * m)]),
+                                         abs(v - ss[int((v - sa) / (sb - sa) * m) + 1])) > 0.05:
+                    extra.append(v)
+            ss = sorted(ss + extra)
             ps = [line.interpolate(v % L) for v in ss]
             out = []
             for i, p in enumerate(ps):
@@ -916,6 +1009,48 @@ class FieldPlanner:
             return best[0], True
         return pts, ok
 
+    def route(self, a, b) -> tuple[list, bool]:
+        """Laatste redmiddel: een pad zoeken door het rijgebied (missions/pathfinder.py). Traag, dus alleen als een
+        bocht en de kopakkerringen niet passen."""
+        key = (*(round(v, 2) for v in a[:3]), *(round(v, 2) for v in b[:3]))
+        if key not in self._route_cache:
+            self._route_cache[key] = self.finder.find(a, b)
+        pts = self._route_cache[key]
+        return (list(pts), True) if pts else ([a, b], False)
+
+    def escape(self, a, goals) -> tuple[list, int | None]:
+        """Van a naar de eerste van `goals` die te bereiken is, met een gezocht pad. Mag er achteruit gereden worden, dan
+        eerst een stukje rechtuit of recht terug als hij in een hoek staat (zoals na een rondje tot in de hoek). Geeft (stukken,
+        nummer van het doel), of ([], None)."""
+        goals = [(i, g) for i, g in enumerate(goals)
+                 if self.finder.connected(g, g) and self.finder.has_room((g[0], g[1], g[2] + math.pi))]
+        # Eerst vanaf hier, dan steeds verder rechtuit of recht terug, tot er ruimte is om te keren
+        shifts = [0.0]
+        if self.s.allow_overlap:
+            shifts += [v for i in range(int(4.0 * self.R)) for v in (1.0 + i, -1.0 - i)]
+        blocked, tries = set(), 0
+        for d in shifts:
+            if d and (d > 0) in blocked:
+                continue
+            q = (a[0] + d * math.cos(a[2]), a[1] + d * math.sin(a[2]), a[2])
+            way = _straight(a, q, self.s.point_step_m) if d else []
+            # De beginstand zelf niet: daar staat hij al, en een rondje mag met zijn begin een paar cm krapper liggen
+            if way and not (self._fits_fp(way[1:]) or self._fits(way)):
+                blocked.add(d > 0)                               # verder die kant op past niet
+                continue
+            if not self.finder.connected(q, q) or not self.finder.has_room(q):
+                continue
+            for i, g in goals:
+                pts, ok = self.route(q, g)
+                if ok:
+                    if d < 0:
+                        return [(-1, way), (1, pts)], i
+                    return [(1, way + pts[1:] if way else pts)], i
+            tries += 1
+            if tries >= 2:
+                break
+        return [], None
+
     def _travel_ring(self, a, b, ring):
         lead = 2.5 * self.R
         best = None
@@ -926,8 +1061,11 @@ class FieldPlanner:
             p_in = _pose_on_ring(direction_ring, s_in)
             p_out = _pose_on_ring(direction_ring, s_out)
             p1, ok1 = self.connect(a, p_in)
+            p2, ok2 = self.connect(p_out, b) if ok1 else ([], False)
+            if not (ok1 and ok2):                                # deze ring kan niet: de rest niet uitrekenen
+                best = best or ([], False, math.inf)
+                continue
             arc = _ring_arc(direction_ring, s_in, s_out, self.s.point_step_m)
-            p2, ok2 = self.connect(p_out, b)
             route = p1 + arc[1:] + p2[1:]
             length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(route, route[1:]))
             okk = ok1 and ok2
@@ -949,10 +1087,11 @@ class FieldPlanner:
                 out.append((f"overslaan_{k}", maak_baan_volgorde(m, k)))
         return out
 
-    def plan_cell(self, cell: list[list], entry_pose):
-        """Beste volgorde voor één vak, gegeven waar de robot binnenkomt. Geeft (banen, bochten, naam, kosten)."""
+    def cell_options(self, cell: list[list], entry_pose) -> list[tuple]:
+        """Manieren om één vak te rijden, de goedkoopste eerst: (kosten, banen, naam, volgorde). Per beginpunt en
+        rijrichting alleen de beste."""
         m = len(cell)
-        best = None
+        best: dict = {}
         for name, order in self._pattern_orders(m):
             for mirror in (False, True):
                 seq = [m - 1 - i for i in order] if mirror else order
@@ -962,10 +1101,39 @@ class FieldPlanner:
                         a, b = cell[idx]
                         fwd = (j % 2 == 0) != flip
                         swaths.append([a, b] if fwd else [b, a])
-                    cost, turns = self._cost_swaths(swaths, entry_pose)
-                    if best is None or cost < best[0]:
-                        best = (cost, swaths, turns, name)
-        return best
+                    cost, _ = self._cost_swaths(swaths, entry_pose)
+                    key = (seq[0], flip)
+                    if key not in best or cost < best[key][0]:
+                        best[key] = (cost, swaths, name, list(seq))
+        return sorted(best.values(), key=lambda o: o[0])
+
+    def cell_sequence(self, cells: list, todo: list[int], entry_pose, width: int = 40) -> list[tuple]:
+        """Volgorde van de vakken die vooruitkijkt: [(vak, optie), ...]. Steeds het dichtstbijzijnde vak nemen laat
+        er vaak een over waar hij aan het eind voor terug moet; dit houdt de `width` beste reeksen tegelijk bij."""
+        opts = {ci: self.cell_options(cells[ci], None) for ci in todo}
+        memo: dict = {}
+
+        def link(p, ref, q):
+            if ref not in memo:
+                path = dubins_shortest(p, q, self.R)
+                memo[ref] = path.length if path is not None else math.dist(p[:2], q[:2])
+            return memo[ref]
+
+        states = [(0.0, entry_pose, None, ())]
+        for _ in todo:
+            nxt: dict = {}
+            for cost, pose, at, seq in states:
+                used = {ci for ci, _ in seq}
+                for ci in todo:
+                    if ci in used:
+                        continue
+                    for k, (c, sw, _, _) in enumerate(opts[ci]):
+                        total = cost + c + link(pose, (at, (ci, k)), self._pose(*sw[0], at_end=False))
+                        key = (frozenset(used | {ci}), ci, k)
+                        if key not in nxt or total < nxt[key][0]:
+                            nxt[key] = (total, self._pose(*sw[-1], at_end=True), (ci, k), (*seq, (ci, k)))
+            states = sorted(nxt.values(), key=lambda st: st[0])[:width]
+        return [(ci, opts[ci][k]) for ci, k in states[0][3]]
 
     def _pose(self, a, b, at_end: bool):
         th = math.atan2(b[1] - a[1], b[0] - a[0])
@@ -1000,17 +1168,16 @@ class FieldPlanner:
         key = (round(a[0], 2), round(a[1], 2), round(a[2], 3), round(b[0], 2), round(b[1], 2), round(b[2], 3))
         if key in self._fit_cache:
             return self._fit_cache[key]
-        res = None
-        for p in dubins_all(a, b, self.R):
-            if self._fits(p.sample(max(0.5, self.s.point_step_m))):
-                res = p.length
-                break
+        p, _ = self._first_fit(dubins_all(a, b, self.R), max(0.5, self.s.point_step_m))
+        res = None if p is None else p.length
         self._fit_cache[key] = res
         return res
 
     # ------------------------------------------------------------------ inkorten tot de bocht past
-    def fit_turns(self, swaths, label_prefix: str):
-        """Bochten tussen opeenvolgende banen; past een bocht niet, kort dan de twee baaneinden in."""
+    def fit_turns(self, swaths, rings=None):
+        """Bochten tussen opeenvolgende banen; past een bocht niet, kort dan de twee baaneinden in, en anders over een
+        kopakkerring naar de volgende baan. Kan dat ook niet, dan stopt het vak daar: de banen erna gaan uit `swaths`
+        (de lijst wordt ingekort) en worden later als eigen vak geprobeerd."""
         turns = []
         step = 0.5
         max_trim = 4.0 * self.R + self.w
@@ -1019,6 +1186,7 @@ class FieldPlanner:
         for k in range(len(swaths) - 1):
             trimmed = 0.0
             fallback = None
+            orig = (list(swaths[k]), list(swaths[k + 1]))
             while True:
                 a0, b0 = swaths[k]
                 a1, b1 = swaths[k + 1]
@@ -1046,15 +1214,33 @@ class FieldPlanner:
                 swaths[k], swaths[k + 1], pts = fallback      # inkorten hielp niet: dan toch de lange bocht
                 pieces, ok, trimmed = [(1, pts)], True, 0.0
             if not ok:
-                self.warnings.append(f"{label_prefix} bocht {k + 1}: past niet binnen het toegestane gebied")
+                swaths[k], swaths[k + 1] = orig
+                e, b = self._pose(*orig[0], True), self._pose(*orig[1], False)
+                pts, ok = self.travel(e, b, rings)
+                if not ok:
+                    pts, ok = self.route(e, b)
+                pieces, trimmed = [(1, pts)], 0.0
+            if not ok:
+                del swaths[k + 1:]
+                break
             turns.append((pieces, ok, trimmed))
         return turns
 
     # ------------------------------------------------------------------ alles
-    def plan(self) -> dict:
+    def plan(self, heading_deg: float | None = None, lookahead: bool = False,
+             start_xy: tuple[float, float] | None = None, by_part: bool | None = None) -> dict:
+        """Eén volledig plan. `heading_deg`: deze baanrichting in plaats van de geschatte beste; `lookahead`: volgorde
+        van de vakken vooruitkijkend (cell_sequence) in plaats van steeds het goedkoopste volgende vak; `by_part`: een
+        veld dat op een hals uiteenvalt deel voor deel afmaken (None = alleen bij `efficient`)."""
         t0 = time.time()
         s = self.s
-        rings = self.headland_rings()
+        self.warnings, self.skipped, self.unreachable, self.crop = list(self._base_warnings), [], [], None
+        if self._rings_memo is None:
+            n_warn = len(self.warnings)
+            self._rings_memo = (self.headland_rings(), self.warnings[n_warn:])
+        else:
+            self.warnings += self._rings_memo[1]
+        rings = self._rings_memo[0]
         n_rounds = len(rings)
         core = self.core_region(n_rounds)
         segments: list[Segment] = []
@@ -1063,7 +1249,7 @@ class FieldPlanner:
         v_travel = max(s.turn_speed_kmh, v_hl) if s.efficient else s.turn_speed_kmh
 
         # Startpunt: waar de robot het veld op komt (startplek van de wereld), anders de eerste hoek
-        start_xy = self.start_xy
+        start_xy = start_xy or self.start_xy
         if start_xy is None:
             c = self.allowed.exterior.coords[0]
             start_xy = (c[0], c[1])
@@ -1108,13 +1294,14 @@ class FieldPlanner:
             lp = last_pose()
             base = rl.project(Point(lp[0], lp[1]))
             best = None
+            sharp = s.allow_overlap and tuple(ring) not in self._soft_rings
             leads = [2.5, 4.0, 6.0, 9.0, 13.0, 18.0, -2.0, -4.0, -7.0, -11.0]
             leads += [24.0 + 3.0 * i for i in range(int(rl.length / (3.0 * self.R)))]
             for lead in leads:
                 s0_try = (base + lead * self.R) % rl.length
-                if s.allow_overlap:
+                if sharp:
                     s0_try = self.ring_start(ring, s0_try)
-                p_try, ok_try = self.connect(lp, _pose_on_ring(ring, s0_try))
+                p_try, ok_try = self.connect(lp, _pose_on_ring(ring, s0_try), best[0] if best else math.inf)
                 if ok_try and (lane_change or self._crosses_crop(p_try) < 1.0):
                     L_try = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(p_try, p_try[1:]))
                     if best is None or L_try < best[0]:
@@ -1124,7 +1311,7 @@ class FieldPlanner:
             if best is not None:
                 return best[1], True, best[2]
             s0 = (base + 2.5 * self.R) % rl.length
-            if s.allow_overlap:
+            if sharp:
                 s0 = self.ring_start(ring, s0)
             pts, ok = self.connect(lp, _pose_on_ring(ring, s0))
             return pts, ok, s0
@@ -1134,14 +1321,16 @@ class FieldPlanner:
             ring = rings[k][pi]
             name = f"rondje {k + 1}" + ("abcdefghij"[pi % 10] if len(rings[k]) > 1 else "")
             rl = LineString(ring + [ring[0]])
+            sharp = s.allow_overlap and tuple(ring) not in self._soft_rings
             if not segments:
                 s0 = rl.project(Point(*start_xy))
-                if s.allow_overlap:
+                if sharp:
                     s0 = self.ring_start(ring, s0)
             else:
                 lane_change = prev_k[0] is not None and abs(k - prev_k[0]) == 1 and \
                     rl.distance(Point(*last_pose()[:2])) < 1.5 * self.w
                 pts, ok, s0 = enter_ring(ring, rl, lane_change)
+                exit_pts = list(segments[-1].pts) if segments[-1].type == "baan" else None
                 trims = 0
                 while not ok and trims < max_trim_steps and trim_last_exit():
                     pts, ok, s0 = enter_ring(ring, rl, lane_change)
@@ -1154,6 +1343,25 @@ class FieldPlanner:
                     rp, rok = self.rs_connect(last_pose(), _pose_on_ring(ring, s0))
                     if rok:
                         pieces, ok = rp, True
+                if not ok and lane_change:                       # niet schuin over te steken: over een andere ring
+                    pts, ok = self.travel(last_pose(), _pose_on_ring(ring, s0), self.travel_rings())
+                    if ok:
+                        pieces, lane_change = [(1, pts)], False
+                if not ok:
+                    if exit_pts is not None:
+                        segments[-1].pts = list(exit_pts)
+                    # Op meer plekken proberen in te stappen: de voor de hand liggende kan net in een hoek liggen
+                    at = [s0] + [(s0 + rl.length * i / 8.0) % rl.length for i in range(1, 8)]
+                    at = [at[0]] + [self.ring_start(ring, v) if sharp else v for v in at[1:]]
+                    at[1:] = sorted(at[1:], key=lambda v: math.dist(_pose_on_ring(ring, v)[:2], last_pose()[:2]))
+                    pieces, hit = self.escape(last_pose(), [_pose_on_ring(ring, v) for v in at])
+                    ok, lane_change = hit is not None, False
+                    s0 = at[hit or 0]
+                if not ok:
+                    if exit_pts is not None:
+                        segments[-1].pts = exit_pts
+                    self.unreachable.append(name)
+                    return False
                 if may_skip and k > 0 and not lane_change:
                     L_over = sum(_pl(p) for _, p in pieces)
                     if rl.length < s.min_cell_eff_pct / 100.0 * (rl.length + L_over):
@@ -1161,7 +1369,7 @@ class FieldPlanner:
                         return False
                 add_pieces("overgang", f"naar {name}", "omlaag" if lane_change else "omhoog",
                            v_hl if lane_change else v_travel, pieces, ok)
-            if s.allow_overlap:
+            if sharp:
                 nc = 0
                 for item in self.ring_round(ring, s0):
                     if item[0] == "rand":
@@ -1201,79 +1409,149 @@ class FieldPlanner:
             if core is None:
                 self.warnings.append("geen hart over na de kopakker: alleen rondjes")
                 return
-            heading = self.best_heading(core, n_rounds)
-            if s.efficient:
+            heading = self.best_heading(core, n_rounds) if heading_deg is None else heading_deg
+            if heading in self._cells_memo:
+                cells = list(self._cells_memo[heading])
+            elif s.efficient:
                 # Vakken uit alle banen (ook de korte), dan per vak de beste richting met alleen de lange banen
                 lines = self._lines(core, self._clip_region(core, n_rounds), heading, trim=True,
                                     min_len=self.min_swath_user)
                 cells = self.relay_cells(self.cells(lines), core, n_rounds, heading)
             else:
                 cells = self.cells(self._lines(core, self._clip_region(core, n_rounds), heading, trim=True))
+            self._cells_memo[heading] = list(cells)
             remaining = list(range(len(cells)))
             travel_ring = [r for k in range(n_rounds) for r in rings[k]] if rings else self.travel_rings()
             if s.allow_overlap:
                 travel_ring = self.travel_rings()        # afgerond: de scherpe rondjes kan hij niet doorrijden
 
+        def enter_cell(swaths):
+            """Van de laatste stand naar het begin van een vak; past dat niet, dan de baaneinden inkorten. Geeft
+            (stukken, past); mislukt het, dan is alles weer zoals het was."""
+            keep, exit_pts = list(swaths[0]), list(segments[-1].pts)
+            pieces, trims = [], 0
+            while self.finder.connected(last_pose(), swaths[0][0]):
+                goal = self._pose(*swaths[0], at_end=False)
+                if self.finder.has_room(last_pose()) and self.finder.has_room((goal[0], goal[1], goal[2] + math.pi)):
+                    pts, ok = self.travel(last_pose(), goal, travel_ring)
+                else:
+                    pts, ok = [], False                          # hij staat vast, of kan daar nooit in: verder inkorten
+                pieces = [(1, pts)]
+                if not ok and s.allow_overlap:
+                    rp, rok = self.rs_connect(last_pose(), goal)
+                    if rok:
+                        pieces, ok = rp, True
+                if ok:
+                    return pieces, True
+                if trims >= max_trim_steps:
+                    break
+                if trims in (12, 24):                            # flink ingekort: misschien is er nu wel ruimte om te keren
+                    pts, ok = self.route(last_pose(), goal)
+                    if ok:
+                        return [(1, pts)], True
+                if trims == 3:
+                    # Een beetje inkorten hielp niet: liever een gezocht pad en de hele baan dan meters baan laten liggen
+                    short = swaths[0], segments[-1].pts
+                    swaths[0], segments[-1].pts = list(keep), list(exit_pts)
+                    pts, ok = self.route(last_pose(), self._pose(*swaths[0], at_end=False))
+                    if ok:
+                        return [(1, pts)], True
+                    swaths[0], segments[-1].pts = short
+                cut_exit = trim_last_exit()
+                a0, b0 = swaths[0]
+                cut_entry = math.hypot(b0[0] - a0[0], b0[1] - a0[1]) > s.min_swath_m + step
+                if cut_entry:
+                    swaths[0] = [_towards(a0, b0, step), b0]
+                if not (cut_exit or cut_entry):
+                    break
+                trims += 1
+            swaths[0], segments[-1].pts = keep, exit_pts
+            pieces, hit = self.escape(last_pose(), [self._pose(*keep, at_end=False)])
+            return pieces, hit is not None
+
         def do_cells(subset=None):
+            ahead: list = []                             # vooruitkijkende volgorde van wat er nog moet
+            history: list = []                           # gereden vakken: (vak, eerste segment, uitgang ervoor)
+            last: set = set()                            # vakken voor het eind: daar kwam hij niet in, of niet meer uit
             while True:
                 cand = [ci for ci in remaining if subset is None or ci in subset]
                 if not cand:
                     return
+                cand = [ci for ci in cand if ci not in last] or cand
                 entry = last_pose() or (start_xy[0], start_xy[1], 0.0)
-                options = [(ci, self.plan_cell(cells[ci], entry)) for ci in cand]
-                ci, (cost, swaths, _, name) = min(options, key=lambda t: t[1][0])
+                if lookahead:
+                    if not ahead or {ci for ci, _ in ahead} != set(cand):
+                        ahead = self.cell_sequence(cells, cand, entry)
+                    ci, first = ahead.pop(0)
+                    options = self.cell_options(cells[ci], entry)
+                    options = [first] + [o for o in options if o[1][0] != first[1][0]]
+                else:
+                    ci, options = min(((c, self.cell_options(cells[c], entry)) for c in cand), key=lambda t: t[1][0][0])
                 remaining.remove(ci)
                 # Nog niet bewerkt gewas: de vakken die nog moeten (niet het vak waar hij nu heen gaat)
                 todo_geom = [LineString(sw).buffer(self.w / 2.0, cap_style="flat") for cj in remaining
                              for sw in cells[cj]]
                 self.crop = unary_union(todo_geom).buffer(-0.5) if todo_geom else None
-                turns = self.fit_turns(swaths, f"vak {len(cells_out) + 1}")
-                if s.efficient:
-                    work = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in swaths)
-                    p0 = self._pose(*swaths[0], at_end=False)
-                    idle = sum(_pl(p) for pieces, _, _ in turns for _, p in pieces)
-                    if segments:
-                        idle += 1.2 * math.hypot(p0[0] - entry[0], p0[1] - entry[1])
-                    if work < s.min_cell_eff_pct / 100.0 * (work + idle):
-                        self.skipped.append(f"vak met {len(swaths)} banen ({work:.0f} m)")
-                        continue
-                if segments:
-                    pts, ok = self.travel(last_pose(), self._pose(*swaths[0], at_end=False), travel_ring)
-                    pieces = [(1, pts)]
-                    if not ok and s.allow_overlap:
-                        rp, rok = self.rs_connect(last_pose(), self._pose(*swaths[0], at_end=False))
-                        if rok:
-                            pieces, ok = rp, True
-                    trims = 0
-                    while not ok and trims < max_trim_steps:
-                        cut_exit = trim_last_exit()
-                        a0, b0 = swaths[0]
-                        cut_entry = math.hypot(b0[0] - a0[0], b0[1] - a0[1]) > s.min_swath_m + step
-                        if cut_entry:
-                            swaths[0] = [_towards(a0, b0, step), b0]
-                        if not (cut_exit or cut_entry):
+                label = f"vak {len(cells_out) + 1}"
+                done = False
+                for _, planned, name, seq in options[:4]:        # lukt de beste ingang niet: een andere hoek van het vak
+                    swaths = [list(sw) for sw in planned]
+                    turns = self.fit_turns(swaths, travel_ring)
+                    if s.efficient:
+                        work = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in swaths)
+                        p0 = self._pose(*swaths[0], at_end=False)
+                        idle = sum(_pl(p) for pieces, _, _ in turns for _, p in pieces)
+                        if segments:
+                            idle += 1.2 * math.hypot(p0[0] - entry[0], p0[1] - entry[1])
+                        if work < s.min_cell_eff_pct / 100.0 * (work + idle):
+                            self.skipped.append(f"vak met {len(planned)} banen ({work:.0f} m)")
+                            done = True
                             break
-                        pts, ok = self.travel(last_pose(), self._pose(*swaths[0], at_end=False), travel_ring)
-                        pieces = [(1, pts)]
-                        if not ok and s.allow_overlap:
-                            rp, rok = self.rs_connect(last_pose(), self._pose(*swaths[0], at_end=False))
-                            if rok:
-                                pieces, ok = rp, True
-                        trims += 1
-                    add_pieces("overgang", f"naar vak {len(cells_out) + 1}", "omhoog", v_travel, pieces, ok)
-                for k, sw in enumerate(swaths):
-                    a, b = sw
-                    th = math.atan2(b[1] - a[1], b[0] - a[0])
-                    add(Segment("baan", f"vak {len(cells_out) + 1} baan {k + 1}", "omlaag", s.speed_kmh,
-                                [(a[0], a[1], th), (b[0], b[1], th)], self._fits([a, b])))
-                    if k < len(turns):
-                        pieces, ok, _ = turns[k]
-                        add_pieces("bocht", f"vak {len(cells_out) + 1} bocht {k + 1}", "omhoog",
-                                   s.turn_speed_kmh, pieces, ok)
-                cells_out.append({"swaths": len(swaths), "pattern": name})
+                    mark = (ci, len(segments), list(segments[-1].pts) if segments else None)
+                    if segments:
+                        pieces, ok = enter_cell(swaths)
+                        if not ok:
+                            continue
+                        add_pieces("overgang", f"naar {label}", "omhoog", v_travel, pieces, ok)
+                    for k, (a, b) in enumerate(swaths):
+                        th = math.atan2(b[1] - a[1], b[0] - a[0])
+                        add(Segment("baan", f"{label} baan {k + 1}", "omlaag", s.speed_kmh,
+                                    [(a[0], a[1], th), (b[0], b[1], th)], self._fits([a, b])))
+                        if k < len(turns):
+                            add_pieces("bocht", f"{label} bocht {k + 1}", "omhoog", s.turn_speed_kmh, turns[k][0],
+                                       turns[k][1])
+                    cells_out.append({"swaths": len(swaths), "pattern": name})
+                    history.append(mark)
+                    if len(swaths) < len(seq):                   # verder dan hier kon hij niet keren: rest is een nieuw vak
+                        cells.append([cells[ci][i] for i in sorted(seq[len(swaths):])])
+                        cells[ci] = [cells[ci][i] for i in sorted(seq[:len(swaths)])]
+                        remaining.append(len(cells) - 1)
+                        if subset is not None:
+                            subset.add(len(cells) - 1)
+                    done = True
+                    break
+                if not done and ci not in last:
+                    # Kan hij hier niet in omdat hij in het vorige (kleinere) vak vast staat, bv. een los baantje in een
+                    # hoek zonder keerruimte: dat vak terugdraaien en als laatste doen. Anders dit vak later proberen.
+                    def work_of(c):
+                        return sum(math.dist(*sw) for sw in cells[c])
+                    if history and history[-1][0] not in last and work_of(history[-1][0]) < work_of(ci):
+                        prev, first_seg, exit_pts = history.pop()
+                        del segments[first_seg:]
+                        if exit_pts is not None:
+                            segments[-1].pts = exit_pts
+                        cells_out.pop()
+                        last.add(prev)
+                        remaining.append(prev)
+                    else:
+                        last.add(ci)
+                    remaining.append(ci)
+                elif not done:
+                    n = len(cells[ci])
+                    self.unreachable.append(f"vak met {n} {'baan' if n == 1 else 'banen'}")
 
         def do_by_part():
-            """Efficient: een deel van het veld helemaal afmaken (rondjes naar binnen, dan zijn vakken) voor hij naar
+            """Een deel van het veld helemaal afmaken (rondjes naar binnen, dan zijn vakken) voor hij naar
             het volgende deel gaat. Anders rijdt hij bij een veld dat op een hals in tweeën valt per rondje heen en
             weer, en daarna nog eens voor de vakken."""
             polys = {(k, i): Polygon(r) for k in range(n_rounds) for i, r in enumerate(rings[k])}
@@ -1298,7 +1576,7 @@ class FieldPlanner:
             def visit(key):
                 # Een binnenrondje met vakken erin blijft: dat is de kopakker waar die vakken op keren. Alleen een
                 # los puntje zonder vakken mag weg als de rit erheen langer is dan het rondje zelf.
-                do_ring(*key, may_skip=not subtree_cells(key))
+                do_ring(*key, may_skip=s.efficient and not subtree_cells(key))
                 todo = list(children[key])
                 while todo:
                     nxt = min(todo, key=lambda kk: ring_dist(*kk))
@@ -1317,7 +1595,7 @@ class FieldPlanner:
         if s.headland_order == "laatst":
             do_cells()
             do_rounds(list(range(n_rounds - 1, -1, -1)))
-        elif s.efficient and n_rounds > 0:
+        elif (s.efficient if by_part is None else by_part) and n_rounds > 0:
             do_by_part()
         else:
             do_rounds(list(range(n_rounds)))
@@ -1325,6 +1603,11 @@ class FieldPlanner:
         if self.skipped:
             self.warnings.append(f"efficient: {len(self.skipped)} stukken overgeslagen (meer rijden dan werk): "
                                  f"{', '.join(self.skipped[:6])}")
+
+        if self.unreachable:
+            tip = "" if s.allow_overlap else "; 'heel veld' (met achteruit) haalt ze misschien wel"
+            self.warnings.append(f"{len(self.unreachable)} stukken overgeslagen: daar kan de robot niet komen of keren "
+                                 f"zonder buiten het veld te raken ({', '.join(self.unreachable[:6])}){tip}")
 
         if not segments:
             raise ValueError("niets te plannen in dit veld")
@@ -1358,8 +1641,83 @@ class FieldPlanner:
             "edge_summary": edge_summary(self.area),
             "stats": stats,
             "warnings": self.warnings,
+            "unreachable": list(self.unreachable),
             "plan_time_s": round(time.time() - t0, 2),
         }
+
+    def _score(self, plan: dict) -> tuple:
+        """Lager is beter: eerst rijdbaar, dan rijtijd plus wat er blijft liggen, omgerekend naar werktijd. Bij
+        `efficient` weegt dat zoals bij het overslaan van een vak; anders zwaarder, en bij heel veld het zwaarst."""
+        s, st = self.s, plan["stats"]
+        lam = 6.0 if s.allow_overlap else 100.0 / max(1.0, s.min_cell_eff_pct) if s.efficient else 3.0
+        bad = sum(1 for sg in plan["segments"] if not sg.ok) + (0 if plan["safety"]["ok"] else 1)
+        time_s = sum(d["length"] / max(0.1, d["v"]) for d in ({"length": sg.length, "v": sg.speed_kmh / 3.6}
+                                                               for sg in plan["segments"]))
+        return bad, time_s + lam * st["missed_m2"] / self.w_eff / (s.speed_kmh / 3.6)
+
+    def plan_best(self) -> dict:
+        """Het beste van een paar volledige plannen (zie 8. bovenaan). De uitkomst is nooit slechter dan `plan()`."""
+        t0 = time.time()
+        base = best = self.plan()
+        best_score, how = self._score(base), "schatting"
+        room = base["stats"]["missed_m2"] + max(2.0, 0.0005 * base["stats"]["allowed_m2"])
+        n_tried = 1
+
+        def attempt(label, **kw):
+            nonlocal best, best_score, how, n_tried
+            try:
+                p = self.plan(**kw)
+            except ValueError:
+                return
+            n_tried += 1
+            sc = self._score(p)
+            keeps = self.s.efficient or p["stats"]["missed_m2"] <= room or sc[0] < best_score[0]
+            if keeps and (sc[0], sc[1] + 1.0) < best_score:
+                best, best_score, how = p, sc, label
+
+        if self.s.search > 0:
+            start, look = {}, False
+            outer = self._rings_memo[0][0] if self._rings_memo[0] else []
+            if base["unreachable"] and len(outer) > 1:
+                # Het veld valt uiteen in delen waar hij niet tussendoor kan: dan liever in het grootste deel beginnen
+                big = max(outer, key=lambda r: Polygon(r).area)
+                attempt("begin in het grootste deel", start_xy=big[0])
+                if best is not base:
+                    start = {"start_xy": big[0]}
+            # Valt het veld binnen de rondjes uiteen, dan elk deel in één keer afmaken in plaats van per rondje en daarna
+            # nog eens per vak heen en weer: zelfde werk, veel minder rijden met het werktuig omhoog
+            if not self.s.efficient and self.s.headland_order != "laatst" and any(len(r) > 1 for r in self._rings_memo[0]):
+                prev = best
+                attempt("deel voor deel", by_part=True, lookahead=True, **start)
+                if best is not prev:
+                    start["by_part"] = look = True
+            h0 = base["swath_heading_deg"]
+            scores = list(self._heading_scores) if self.s.swath_heading_deg is None else []
+            if h0 is not None and not look and len(base["cells"]) > 2:
+                prev = best
+                attempt("volgorde van de vakken", heading_deg=h0, lookahead=True, **start)
+                look = best is not prev
+            tried = [h0]
+            for cost, h in scores:
+                # In een krap veld (veel gezochte paden) kost elk extra plan te lang voor het beetje dat het oplevert
+                if len(tried) > self.s.search or cost > 1.1 * scores[0][0] or len(self._route_cache) > 40:
+                    break
+                if all(min(abs(h - t), 180.0 - abs(h - t)) >= 8.0 for t in tried):
+                    tried.append(h)
+                    attempt("baanrichting", heading_deg=h, lookahead=look, **start)
+        if self.s.allow_overlap and (best["unreachable"] or best_score[0]):
+            # Heel veld hoort nooit minder te doen dan de gewone missie. Kwam hij ergens niet of past er iets niet, dan
+            # die ook proberen
+            plain = FieldPlanner(self.world, self.field_id, replace(self.s, allow_overlap=False), self.R, self.start_xy,
+                                 vehicle=self.vehicle)
+            other = plain.plan_best()
+            n_tried += other["search"]["tried"]
+            if self._score(other) < best_score:
+                best, how = {**other, "settings": base["settings"]}, "zonder achteruit"
+        best["search"] = {"tried": n_tried, "chosen": how, "first_min": base["stats"]["time_min"],
+                          "first_missed_m2": base["stats"]["missed_m2"]}
+        best["plan_time_s"] = round(time.time() - t0, 2)
+        return best
 
     def _lift_no_work(self, segments: list) -> list:
         """Waar een werkgang door een niet-werken-gebied gaat (doorrijdbaar gat, rijzone): werktuig omhoog."""
@@ -1467,7 +1825,7 @@ def plan_field(world, field_id: str, settings: PlanSettings | dict | None = None
     if start_xy is None and world.start_pose is not None:
         sx, sy, _ = world.start_xy_heading()
         start_xy = (sx, sy)
-    return FieldPlanner(world, field_id, s, R, start_xy, vehicle=vehicle).plan()
+    return FieldPlanner(world, field_id, s, R, start_xy, vehicle=vehicle).plan_best()
 
 
 def _r(v, n=3):
@@ -1513,6 +1871,7 @@ def plan_view(plan: dict) -> dict:
                      for sg in plan["segments"]],
         "stats": st,
         "warnings": plan["warnings"],
+        "search": plan.get("search"),
         "plan_time_s": plan["plan_time_s"],
     }
 

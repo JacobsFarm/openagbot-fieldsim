@@ -47,6 +47,7 @@ from openagbot_fieldsim.missions.dubins import dubins_all
 from openagbot_fieldsim.missions.field_plan import (FORMAT, VERSION, FieldPlanner, PlanSettings, Segment, _compass,
                                                     _poly_json, _r, robot_turn_radius)
 from openagbot_fieldsim.missions.lanes import dedupe, fillet, is_lane, lane_corridor, section_at, turn_text
+from openagbot_fieldsim.missions.tour import best_tour
 from openagbot_fieldsim.missions.safety import check_path, geofence_export, hazards, passage_corridor, precheck_segments
 
 TRANSIT_SURFACES = ("yard", "paved", "track")
@@ -734,6 +735,32 @@ class FarmGraph:
                 best = (dist[key], key)
         return best if best else (math.inf, None)
 
+    def field_order(self, here, field_ids: list[str], home=None, ends: dict | None = None) -> list[str]:
+        """Kortste volgorde van de velden vanaf `here` (gebied, punt), met de terugreis naar `home` erbij als die er is.
+        `ends`: waar de robot in een veld klaar is (gebied, punt), uit een eerder plan; anders het midden van het veld.
+        Wat niet te bereiken is staat er niet in."""
+        region = {fid: self.field_region(fid) for fid in field_ids}
+
+        def arrive(src, fid, dist):
+            return self.entry(region[fid], src[0], src[1], dist)[0]
+
+        dist, _ = self.dijkstra(*here)
+        start = {fid: arrive(here, fid, dist) for fid in field_ids}
+        ids = [fid for fid in field_ids if start[fid] < math.inf]
+        d, end = [], []
+        for a in ids:
+            geom = self.regions[region[a]].geom
+            src = (ends or {}).get(a) or (region[a], self.regions[region[a]].snap((geom.centroid.x, geom.centroid.y)))
+            dist, _ = self.dijkstra(*src)
+            d.append([arrive(src, b, dist) if a != b else 0.0 for b in ids])
+            back = 0.0
+            if home is not None:
+                back = min([dist[k] + self._dist(home[0], n["xy"], home[1]) for k, n in self.nodes.items()
+                            if n["region"] == home[0] and k in dist] +
+                           ([self._dist(home[0], src[1], home[1])] if home[0] == src[0] else []), default=math.inf)
+            end.append(back if back < math.inf else 1e7)         # niet terug kunnen is geen reden een veld te laten
+        return [ids[i] for i in best_tour([start[f] for f in ids], d, end)]
+
     def hops(self, src_region: int, src_xy, dst_region: int, dst_xy, dist: dict, prev: dict):
         """Route als lijst stukken: ("gebied", index, punten) en ("doorgang", id, punten). None = onbereikbaar."""
         def path(region, a, b):
@@ -987,11 +1014,16 @@ def _turn_radius(s: PlanSettings, vehicle) -> float:
 
 
 # ---------------------------------------------------------------------------------------------------- missie
+ORDER_TRIES = 3                  # zoveel andere volgordes van de velden helemaal uitplannen
+
+
 def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings | dict | None = None, vehicle=None,
               start_xy: tuple[float, float] | None = None, return_home: bool = True, order: str = "auto") -> dict:
     """Hele-boerderij-missie: volgorde van de velden, elk veld gepland, ertussen alleen via doorgangen.
 
-    `order`: "auto" = steeds het dichtstbijzijnde veld, "gegeven" = de volgorde van `field_ids`.
+    `order`: "auto" = de kortste missie: een paar volgordes worden helemaal uitgepland (steeds het dichtstbijzijnde veld,
+    en de kortste rit gerekend vanaf waar de robot in elk veld echt klaar is) en de snelste wint; "dichtstbij" = steeds
+    het dichtstbijzijnde veld; "gegeven" = de volgorde van `field_ids`.
     """
     t0 = time.time()
     s = settings if isinstance(settings, PlanSettings) else PlanSettings.from_dict(settings)
@@ -1028,80 +1060,112 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
     elif math.hypot(here[1][0] - start_xy[0], here[1][1] - start_xy[1]) > 0.5:
         warnings.append(f"startplek ligt {math.hypot(here[1][0] - start_xy[0], here[1][1] - start_xy[1]):.1f} m "
                         f"buiten {graph.regions[here[0]].name}; de route begint op de rand daarvan")
-    segments: list[Segment] = []
-    fields_out = []
-    allowed = []
-    used_passages: list[str] = []
+    plans: dict = {}                             # (veld, binnenkomst) -> veldplan of foutmelding; voor alle volgordes
+    skipped = list(unreachable)
 
-    def add_transit(hops, label, goal_pose=None, field_meta=None):
-        segs = graph.segments(hops, label, s.transport_speed_kmh, field_meta)
-        if goal_pose is not None and segs and segs[-1].type == "transport":
-            kind, ref, pts = hops[-1]
-            segs[-1].pts = _approach(graph.regions[ref], pts, goal_pose, R, s.point_step_m)
-        for sg in segs:
-            for pid in ([sg.meta["doorgang"], *(sg.meta.get("rijpaden") or [])] if sg.type == "doorgang" else []):
-                if pid and pid not in used_passages:
-                    used_passages.append(pid)
-        segments.extend(sg for sg in segs if len(sg.pts) >= 2)
+    def field_plan(fid, entry_xy):
+        key = (fid, round(entry_xy[0], 1), round(entry_xy[1], 1))
+        if key not in plans:
+            fld = world.field_by_id(fid)
+            fs = replace(s, clearance=dict(s.clearance))
+            if fld.headland_rounds is not None:
+                fs.headland_rounds = int(fld.headland_rounds)
+            try:
+                plans[key] = FieldPlanner(world, fid, fs, R, entry_xy).plan_best()
+            except ValueError as e:
+                plans[key] = str(e)
+        return plans[key]
 
-    while todo:
-        dist, prev = graph.dijkstra(*here)
-        cands = []
-        for fid in (todo if order != "gegeven" else todo[:1]):
-            d, key = graph.entry(graph.field_region(fid), here[0], here[1], dist)
-            if d < math.inf:
-                cands.append((d, fid, key))
-        if not cands:
-            if order == "gegeven":
-                fid = todo.pop(0)
-                unreachable.append({"field": fid, "name": names[fid],
-                                    "reason": "geen route via rijpaden en doorgangen vanaf de vorige plek"})
+    def run(route: list[str], strict_order: bool = False) -> dict:
+        """De hele missie: de velden in de volgorde van `route` (leeg = steeds het dichtstbijzijnde)."""
+        out = {"segments": [], "fields": [], "allowed": [], "used": [], "unreachable": list(skipped), "warnings": [],
+               "ends": {}}
+
+        def add_transit(hops, label, goal_pose=None, field_meta=None):
+            segs = graph.segments(hops, label, s.transport_speed_kmh, field_meta)
+            if goal_pose is not None and segs and segs[-1].type == "transport":
+                kind, ref, pts = hops[-1]
+                segs[-1].pts = _approach(graph.regions[ref], pts, goal_pose, R, s.point_step_m)
+            for sg in segs:
+                for pid in ([sg.meta["doorgang"], *(sg.meta.get("rijpaden") or [])] if sg.type == "doorgang" else []):
+                    if pid and pid not in out["used"]:
+                        out["used"].append(pid)
+            out["segments"].extend(sg for sg in segs if len(sg.pts) >= 2)
+
+        def leave_out(fid, reason):
+            out["unreachable"].append({"field": fid, "name": names[fid], "reason": reason})
+
+        at, left = here, list(todo)
+        while left:
+            dist, prev = graph.dijkstra(*at)
+            reach = {}
+            for fid in left:
+                d, key = graph.entry(graph.field_region(fid), at[0], at[1], dist)
+                if d < math.inf:
+                    reach[fid] = (d, key)
+            route = [fid for fid in route if fid in left]
+            if strict_order and left[0] not in reach:
+                leave_out(left.pop(0), "geen route via rijpaden en doorgangen vanaf de vorige plek")
                 continue
-            break
-        d, fid, key = min(cands, key=lambda t: t[0])
-        todo.remove(fid)
-        ri = graph.field_region(fid)
-        entry_xy = here[1] if key is None else graph.nodes[key]["xy"]
-        fld = world.field_by_id(fid)
-        fs = replace(s, clearance=dict(s.clearance))
-        if fld.headland_rounds is not None:
-            fs.headland_rounds = int(fld.headland_rounds)
-        try:
-            plan = FieldPlanner(world, fid, fs, R, entry_xy).plan()
-        except ValueError as e:
-            unreachable.append({"field": fid, "name": names[fid], "reason": f"niet te plannen: {e}"})
-            continue
-        first = plan["segments"][0].pts[0]
-        hops = graph.hops(here[0], here[1], ri, (first[0], first[1]), dist, prev)
-        if hops is None:
-            unreachable.append({"field": fid, "name": names[fid], "reason": "begin van de veldmissie is vanaf de "
-                                "doorgang niet te bereiken"})
-            continue
-        add_transit(hops, f"naar {fld.name}", first, {"veld": fid})
-        for sg in plan["segments"]:
-            sg.label = f"{fld.name}: {sg.label}"
-            sg.meta["veld"] = fid
-            segments.append(sg)
-        allowed.append(plan.get("full") or plan["allowed"])
-        st = plan["stats"]
-        fields_out.append({"id": fid, "name": fld.name, "rounds": plan["rounds"],
-                           "swath_heading_deg": plan["swath_heading_deg"], "worked_m2": st["worked_m2"],
-                           "allowed_m2": st["allowed_m2"], "coverage_allowed_pct": st["coverage_allowed_pct"],
-                           "time_min": st["time_min"], "warnings": plan["warnings"]})
-        warnings += [f"{fld.name}: {w}" for w in plan["warnings"]]
-        last = plan["segments"][-1].pts[-1]
-        here = (ri, graph.regions[ri].snap((last[0], last[1])))
-    for fid in todo:
-        unreachable.append({"field": fid, "name": names[fid],
-                            "reason": ("geen rijpad of doorgang: teken een rijpad tot in dit veld" if graph.strict
-                                       else "geen doorgang: teken een doorgang (dam, hek) naar dit veld")})
-    if return_home and fields_out:
-        dist, prev = graph.dijkstra(*here)
-        hops = graph.hops(here[0], here[1], home[0], home[1], dist, prev)
-        if hops is None:
-            warnings.append("geen route terug naar de startplek (doorgang met één richting?)")
-        else:
-            add_transit(hops, "terug naar de startplek")
+            if not reach:
+                break
+            fid = left[0] if strict_order else next((f for f in route if f in reach), None) or \
+                min(reach, key=lambda f: reach[f][0])
+            key = reach[fid][1]
+            left.remove(fid)
+            ri = graph.field_region(fid)
+            fld = world.field_by_id(fid)
+            plan = field_plan(fid, at[1] if key is None else graph.nodes[key]["xy"])
+            if isinstance(plan, str):
+                leave_out(fid, f"niet te plannen: {plan}")
+                continue
+            first = plan["segments"][0].pts[0]
+            hops = graph.hops(at[0], at[1], ri, (first[0], first[1]), dist, prev)
+            if hops is None:
+                leave_out(fid, "begin van de veldmissie is vanaf de doorgang niet te bereiken")
+                continue
+            add_transit(hops, f"naar {fld.name}", first, {"veld": fid})
+            out["segments"] += [replace(sg, label=f"{fld.name}: {sg.label}", meta={**sg.meta, "veld": fid})
+                                for sg in plan["segments"]]
+            out["allowed"].append(plan.get("full") or plan["allowed"])
+            st = plan["stats"]
+            out["fields"].append({"id": fid, "name": fld.name, "rounds": plan["rounds"],
+                                  "swath_heading_deg": plan["swath_heading_deg"], "worked_m2": st["worked_m2"],
+                                  "allowed_m2": st["allowed_m2"], "coverage_allowed_pct": st["coverage_allowed_pct"],
+                                  "time_min": st["time_min"], "warnings": plan["warnings"]})
+            out["warnings"] += [f"{fld.name}: {w}" for w in plan["warnings"]]
+            last = plan["segments"][-1].pts[-1]
+            at = out["ends"][fid] = (ri, graph.regions[ri].snap((last[0], last[1])))
+        for fid in left:
+            leave_out(fid, "geen rijpad of doorgang: teken een rijpad tot in dit veld" if graph.strict
+                      else "geen doorgang: teken een doorgang (dam, hek) naar dit veld")
+        if return_home and out["fields"]:
+            dist, prev = graph.dijkstra(*at)
+            hops = graph.hops(at[0], at[1], home[0], home[1], dist, prev)
+            if hops is None:
+                out["warnings"].append("geen route terug naar de startplek (doorgang met één richting?)")
+            else:
+                add_transit(hops, "terug naar de startplek")
+        out["time_s"] = sum(sg.length / max(0.1, sg.speed_kmh / 3.6) for sg in out["segments"])
+        return out
+
+    best = run([], strict_order=order == "gegeven")
+    if order == "auto" and len(best["fields"]) > 1:
+        ends = dict(best["ends"])
+        seen = {tuple(f["id"] for f in best["fields"])}
+        ids = [f["id"] for f in best["fields"]]
+        for _ in range(ORDER_TRIES):
+            route = graph.field_order(here, ids, home if return_home else None, ends)
+            if tuple(route) in seen:
+                break
+            seen.add(tuple(route))
+            cand = run(route)
+            ends.update(cand["ends"])
+            if (-len(cand["fields"]), cand["time_s"]) < (-len(best["fields"]), best["time_s"] - 1.0):
+                best = cand
+    segments, fields_out, allowed, used_passages, unreachable = (
+        best[k] for k in ("segments", "fields", "allowed", "used", "unreachable"))
+    warnings += best["warnings"]
     if not segments:
         reasons = "; ".join(f"{u['name']}: {u['reason']}" for u in unreachable[:4])
         raise ValueError(f"geen enkel veld is te bereiken ({reasons})" if unreachable else "geen velden om te plannen")

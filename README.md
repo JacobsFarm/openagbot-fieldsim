@@ -107,9 +107,12 @@ Screenshots of it are in the [Bruut_OpenAgbot README](https://github.com/JacobsF
   the config). Per edge type (ditch, road, fence, building) you set how far it stays away. *Plan* shows the path,
   the edges in colour and the numbers (coverage, time, efficiency); *Rijden in de sim* drives it with the real
   software as a waypoint route; download `veldmissie.json` / `waypoints.json` or *Stuur* it to the real robot.
-  See PLAN.md 5a.
-- *Boerderij* (farm): several fields in a row. The planner picks the order (always the nearest field next), plans
-  each field and drives between them as transport, **only through crossings** (dam, culvert, bridge, gate, road
+  The planner works out several complete missions (other swath directions, other cell orders, part by part) and
+  keeps the best one; a spot the robot cannot reach or turn in is left out with a warning instead of making the whole
+  mission undrivable. *Vergelijk missies* puts the choices for this field side by side (normal, efficient, whole
+  field, one round fewer or more) with time and area left; click one to use it. See PLAN.md 5a.
+- *Boerderij* (farm): several fields in a row. The planner picks the order (it plans a few orders completely,
+  including the way back, and keeps the fastest), plans each field and drives between them as transport, **only through crossings** (dam, culvert, bridge, gate, road
   crossing). A field without a crossing is left out of the mission and listed with the reason. See
   [World editor](#world-editor).
 - *AB-lijn* (AB line): set work width and headland; *Opslaan + start* writes the mission to
@@ -362,6 +365,8 @@ Inno Setup. The OpenAgbot backend runs as a second process of the same .exe (`op
 | `openagbot_fieldsim/missions/boundary.py` | field edge: what lies next to it (ditch, road, fence, building, neighbouring parcel) and the allowed work area |
 | `openagbot_fieldsim/missions/dubins.py` | Dubins paths (shortest forward path with minimum turning radius) for turns and transitions |
 | `openagbot_fieldsim/missions/field_plan.py` | field mission: headland rounds, swaths, order, turns, coverage; outputs `veldmissie.json` and `waypoints.json` |
+| `openagbot_fieldsim/missions/pathfinder.py` | path search (hybrid A*) for where a single turn or headland ring does not fit |
+| `openagbot_fieldsim/missions/tour.py` | order of the fields: shortest tour |
 | `openagbot_fieldsim/missions/safety.py` | hazards (stop / avoid), route check before driving, monitoring while driving, geofence for the robot |
 | `openagbot_fieldsim/missions/farm_route.py` | route graph (fields, drive areas, crossings), farm mission, crossing suggestions |
 | `openagbot_fieldsim/missions/lanes.py` | lanes: zone around a fixed line, rounding corners on the turning circle |

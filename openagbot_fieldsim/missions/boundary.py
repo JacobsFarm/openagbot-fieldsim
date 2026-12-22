@@ -53,6 +53,7 @@ class Obstacle:
 
 
 DITCH_ZONE_M = 2.0        # standaard slootzone: verboden strook langs sloot en water
+WORLD_EDGE_M = 0.5            # zo ver blijft een plan binnen de rand van het wereldgebied (neus plus remweg)
 PLAN_MARGIN_M = 0.3       # de planner blijft daar nog zoveel buiten
 
 
@@ -201,6 +202,18 @@ def field_area(world, field_id: str, clearance: dict | None = None, border_min_m
     if keep_out:
         allowed = allowed.difference(unary_union(keep_out))
     warnings = []
+    # Buiten het wereldgebied (gebied + marge) stoppen de robot en de sim altijd. Een perceel dat er deels uitsteekt
+    # wordt dus tot die rand gepland, anders keurt de veiligheidscontrole het hele veld af.
+    if getattr(world, "area_xy", None) and len(world.area_xy) >= 3:
+        inside = Polygon(world.area_xy).buffer(world.margin_m - WORLD_EDGE_M)
+        if not inside.contains(allowed):
+            cut = allowed.difference(inside).area
+            allowed = allowed.intersection(inside)
+            if cut > 1.0 and not allowed.is_empty:
+                warnings.append(f"{cut:.0f} m2 ligt buiten het wereldgebied en wordt niet gepland; maak het gebied van "
+                                "de wereld groter om het hele veld te doen")
+            if allowed.geom_type not in ("Polygon", "MultiPolygon"):
+                allowed = unary_union([g for g in getattr(allowed, "geoms", []) if g.area > 0])
     dropped = 0.0
     if isinstance(allowed, MultiPolygon):
         parts = sorted(allowed.geoms, key=lambda g: g.area, reverse=True)

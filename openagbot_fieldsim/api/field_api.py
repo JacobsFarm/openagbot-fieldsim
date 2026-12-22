@@ -70,6 +70,7 @@ class PushBody(BaseModel):
 
 def register(app: FastAPI, sim_app) -> None:
     cache: dict[str, dict] = {}           # field -> {"plan", "view", "world"}
+    tries: dict[tuple, tuple] = {}        # laatste plannen (vergelijken, en daarna kiezen zonder opnieuw te rekenen)
 
     def world():
         if sim_app.world is None:
@@ -145,16 +146,45 @@ def register(app: FastAPI, sim_app) -> None:
             rx, ry, _ = w.start_xy_heading()
         return min(pts, key=lambda p: math.hypot(p.xy[0] - rx, p.xy[1] - ry))
 
+    def make_plan(w, body: PlanBody):
+        """(plan, startpunt); hetzelfde plan met dezelfde instellingen komt uit het geheugen."""
+        try:
+            sp = pick_start(w, body.field, body.start_point)
+            xy = None if sp is None else (sp.xy[0], sp.xy[1])
+            vehicle = sim_app.sim.params if sim_app.sim is not None else None
+            # Alles wat het plan bepaalt en kan veranderen zonder dat de wereld opnieuw geladen wordt: de startplek, de
+            # maten van de robot en de datum (nesten in hun periode)
+            key = (body.field, json.dumps(body.settings, sort_keys=True),
+                   xy or (w.start_xy_heading()[:2] if w.start_pose is not None else None),
+                   repr(vehicle), time.strftime("%Y-%m-%d"))
+            hit = tries.get(key)
+            if hit is not None and hit[0] is w:
+                return hit[1], sp
+            p = plan_field(w, body.field, PlanSettings.from_dict(body.settings), vehicle, xy)
+        except (KeyError, ValueError, TypeError) as e:
+            raise HTTPException(400, str(e))
+        for old in [k for k, v in list(tries.items()) if v[0] is not w]:
+            tries.pop(old, None)
+        while len(tries) >= 8:
+            tries.pop(next(iter(tries)), None)
+        tries[key] = (w, p)
+        return p, sp
+
+    @app.post("/api/fieldmission/try")
+    def try_plan(body: PlanBody):
+        """Alleen de cijfers van een plan, om missies te vergelijken. Verandert de huidige missie van het veld niet."""
+        p, _ = make_plan(world(), body)
+        st = p["stats"]
+        return {**{k: st[k] for k in ("time_min", "length_m", "coverage_allowed_pct", "missed_m2", "efficiency_pct",
+                                      "reverse_n", "worked_m2")},
+                "rounds": p["rounds"], "swath_heading_deg": p["swath_heading_deg"],
+                "drivable": bool(p["safety"]["ok"]) and all(sg.ok for sg in p["segments"]),
+                "skipped": len(p["unreachable"])}
+
     @app.post("/api/fieldmission/plan")
     def plan(body: PlanBody):
         w = world()
-        try:
-            s = PlanSettings.from_dict(body.settings)
-            vehicle = sim_app.sim.params if sim_app.sim is not None else None
-            sp = pick_start(w, body.field, body.start_point)
-            p = plan_field(w, body.field, s, vehicle, None if sp is None else (sp.xy[0], sp.xy[1]))
-        except (KeyError, ValueError, TypeError) as e:
-            raise HTTPException(400, str(e))
+        p, sp = make_plan(w, body)
         view = plan_view(p)
         if sp is not None and p["segments"]:
             x0, y0 = p["segments"][0].pts[0][:2]

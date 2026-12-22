@@ -331,6 +331,19 @@ een boer het rijdt en levert één rijpad op:
    omhoog/omlaag) en `waypoints.json` die OpenAgbot nu al rijdt (pure pursuit). Wat OpenAgbot nog mist om de
    veldmissie volledig te rijden: OpenAgbot `docs/veldmissie.md`.
 
+7. **Varianten** (2026-12-22): de keuzes hierboven zijn schattingen. Daarom plant `plan_best` een paar missies helemaal
+   uit (andere baanrichtingen, vooruitkijkende volgorde van de vakken, deel voor deel bij een hals, beginnen in het
+   grootste deel) en houdt de beste op echte rijtijd en dekking. `search: 0` zet dat uit. Past een bocht of overgang
+   niet, dan zoekt `missions/pathfinder.py` een pad (alleen vooruit; bij heel veld eerst recht achteruit uit een hoek).
+   Lukt ook dat niet, dan valt dat stuk uit de missie met een waarschuwing: de robot weigert een missie met één onveilig
+   stuk, en dan was het hele veld onrijdbaar. Heel veld valt nooit slechter uit dan de gewone missie: kan hij ergens niet
+   komen, dan wordt die ook geprobeerd. Wat buiten het wereldgebied steekt wordt niet gepland.
+8. **Vergelijken**: `POST /api/fieldmission/try` geeft alleen de cijfers van een plan en laat de huidige missie staan; de
+   tabel "Vergelijken" in het Missie-paneel gebruikt dat.
+
+Gemeten op 83 velden (3 werelden), oud -> nieuw rijdbaar: gewoon 63 -> 83, efficiënt 64 -> 83, heel veld 61 -> 83,
+één rondje 47 -> 83.
+
 Draaicirkel: OpenAgbot begrenst het binnenste voorwiel op 30 graden, dus het midden van de achteras draait om
 L / tan(30) + spoor / 2 = 2,58 m; de planner rekent met 15 % marge (2,97 m).
 
