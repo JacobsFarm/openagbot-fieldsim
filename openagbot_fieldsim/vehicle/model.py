@@ -140,13 +140,12 @@ class VehicleModel:
                 s.stuck = f"wiel {tag} in de sloot"
                 s.v = 0.0
                 return
-        for b in self.world.buildings:
-            from openagbot_fieldsim.world.geometry import point_in_polygon
-            for tag, x, y in self.wheel_contacts():
-                if point_in_polygon(x, y, b.xy):
-                    s.stuck = f"tegen {b.name}"
-                    s.v = 0.0
-                    return
+        for _, x, y in self.wheel_contacts():
+            b = self.world.building_at(x, y)
+            if b is not None:
+                s.stuck = f"tegen {b.name}"
+                s.v = 0.0
+                return
 
     # ------------------------------------------------------------------ GNSS
     def body_point(self, forward: float, right: float, up: float) -> tuple[float, float, float]:

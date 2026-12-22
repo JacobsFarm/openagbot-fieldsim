@@ -3,6 +3,7 @@
   import { onDestroy, onMount } from 'svelte';
   import ConsolePanel from './components/ConsolePanel.svelte';
   import DriveHud from './components/DriveHud.svelte';
+  import FarmSetup from './components/FarmSetup.svelte';
   import FaultPanel from './components/FaultPanel.svelte';
   import FieldMap2D from './components/FieldMap2D.svelte';
   import FleetPanel from './components/FleetPanel.svelte';
@@ -33,7 +34,8 @@
   let st = $state.raw(null);             // live toestand van de sim
   let ab = $state.raw(null);             // status van OpenAgbot
   let connected = $state(false);
-  let screen = $state('menu');           // menu | sim | editor
+  let screen = $state('menu');           // menu | sim | editor | setup (nieuwe boerderij)
+  let firstRun = $state(false);          // nog geen eigen boerderij: de wizard opent vanzelf
   let loading = $state(true);
   let paused = $state(false);            // pauzemenu open
   let settings = $state(loadSettings());
@@ -80,7 +82,7 @@
     ['replay', 'Replay', 'replay'], ['storingen', 'Storingen', 'fault'], ['console', 'Console', 'console'],
     ['wereld', 'Wereld', 'world']];
   const viewToggles = [['boundaries', 'Perceelgrenzen'], ['labels', 'Veldnamen'], ['nogo', 'Sloten markeren'],
-    ['farm', 'Doorgangen, zones, slootzone'], ['aerial', 'Luchtfoto (PDOK)'],
+    ['farm', 'Doorgangen, zones, slootzone'], ['aerial', 'Luchtfoto'],
     ['legend', 'Legenda van de missie (L)']];
 
   // Terrein in beeld op 1 m (zelfde raster als de fysica) als de wereld dat toelaat, anders grover
@@ -230,7 +232,7 @@
   function onKey(e, down) {
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (screen === 'editor') return;          // de editor heeft zijn eigen toetsen
+    if (screen === 'editor' || screen === 'setup') return;     // die hebben hun eigen toetsen
     if (screen === 'menu') {
       if (down && k === 'Enter' && !loading && scene) start();
       return;
@@ -318,6 +320,21 @@
     try { defaultWorld = (await post('/api/world/default', { name })).default; } catch { /* sim herstart */ }
   }
 
+  // Wizard "Nieuwe boerderij": de eerste keer vanzelf, daarna via het menu
+  function closeSetup() {
+    try { localStorage.setItem('fieldsim.setupSeen', '1'); } catch { /* privé */ }
+    firstRun = false;
+    screen = 'menu';
+  }
+
+  async function farmCreated(name) {
+    const first = defaultWorld === 'example';
+    closeSetup();
+    await switchWorld(name);
+    if (first && currentWorld === name) await setDefaultWorld(name);     // voortaan je eigen boerderij bij het opstarten
+    await refreshWorlds();
+  }
+
   function toMainMenu() {
     if (!wasPaused) post('/api/sim/pause', { paused: false }).catch(() => {});
     paused = false; tab = ''; robotUi = null;
@@ -334,6 +351,9 @@
     try {
       const ws = await get('/api/worlds');
       worlds = ws.worlds; currentWorld = ws.current; defaultWorld = ws.default;
+      let seen = false;
+      try { seen = !!localStorage.getItem('fieldsim.setupSeen'); } catch { /* privé */ }
+      if (!seen && worlds.every((w) => w.name === 'example')) { firstRun = true; screen = 'setup'; }
       await loadWorld();
     } catch (e) {
       loading = false;
@@ -426,7 +446,9 @@
 
 {#if screen === 'menu'}
   <MainMenu {worlds} current={currentWorld} {defaultWorld} onDefault={setDefaultWorld} {scene} sim={st} {loading} {settings} onSet={set} onStart={start}
-    onWorld={switchWorld} onEdit={() => (screen = 'editor')} />
+    onWorld={switchWorld} onEdit={() => (screen = 'editor')} onNew={() => (screen = 'setup')} />
+{:else if screen === 'setup'}
+  <FarmSetup {firstRun} onClose={closeSetup} onCreated={farmCreated} />
 {:else if screen === 'editor'}
   <WorldEditor {worlds} onClose={() => { screen = 'menu'; refreshWorlds(); }} onSaved={() => { lastEventT = null; loadWorld(); }}
     onWorldCreated={refreshWorlds} />

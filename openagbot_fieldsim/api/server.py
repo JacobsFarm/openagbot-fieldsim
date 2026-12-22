@@ -18,6 +18,7 @@
   /api/implements...                     aanbouwdelen: zie api/implements_api.py
   /api/fieldmission...                   veldmissies (rondjes + banen + bochten): zie api/field_api.py
   /api/fleet...                          vloot: echte robots live volgen en aansturen: zie api/fleet_api.py
+  /api/setup...                          wizard "Nieuwe boerderij" (percelen aantikken): zie api/setup_api.py
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from openagbot_fieldsim.api import editor_api, farm_api, field_api, fleet_api, implements_api, points_api, queue_api
+from openagbot_fieldsim.api import setup_api
 from openagbot_fieldsim.api.scene import scene, terrain_bytes
 from openagbot_fieldsim import updater
 from openagbot_fieldsim.app import SimApp
@@ -93,7 +95,7 @@ class AbMission(BaseModel):
 
 
 def create_app(sim_app: SimApp) -> FastAPI:
-    app = FastAPI(title="OpenAgbot FieldSim", version="0.1.3")
+    app = FastAPI(title="OpenAgbot FieldSim", version="0.2.0")
 
     def need_sim():
         if sim_app.sim is None:
@@ -331,6 +333,7 @@ def create_app(sim_app: SimApp) -> FastAPI:
     implements_api.register(app, sim_app)
     fleet_api.register(app, sim_app)
     queue_api.register(app, sim_app)
+    setup_api.register(app, sim_app)
     updater.register(app, sim_app)
 
     @app.websocket("/ws")

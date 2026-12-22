@@ -56,7 +56,7 @@
     {#if w.name === current}<span class="small muted">geopend</span>{:else}<button onclick={() => onSwitch(w.name)}>Open</button>{/if}
     {#if w.name === defaultWorld}<span class="small muted" title="Laadt bij het opstarten">★ standaard</span>{:else}<button
       title="Deze wereld laden bij het opstarten" onclick={() => onDefault?.(w.name)}>☆</button>{/if}
-    {#if w.name !== 'example'}<button title="Percelen, vlakken, gebouwen en reliëf ophalen (PDOK, AHN, 3D BAG)"
+    {#if w.name !== 'example'}<button title="Percelen, vlakken, gebouwen en reliëf ophalen (open kaarten van Nederland of België)"
       disabled={build?.running} onclick={() => startBuild(w.name)}>Bouw</button>{/if}
   </div>
 {/each}
@@ -86,8 +86,8 @@
 <div class="row wrap">
   {#each layers as [k, l]}<button class:active={visible[k]} onclick={() => toggle(k)}>{l}</button>{/each}
 </div>
-<div class="tiny muted" style="margin-top:6px">Bronnen: AHN (reliëf), BGT (vlakken, water, gebouwen), BRP (percelen),
-  3D BAG (gebouwhoogtes), via PDOK. Een echte plek blijft buiten git (eigen locatie).</div>
+<div class="tiny muted" style="margin-top:6px">Nederland: AHN, BGT, BRP en 3D BAG via PDOK. Vlaanderen: landbouwgebruikspercelen,
+  GRB en DHMV. Wallonië: SIGEC en PICC, zonder reliëf. Een echte plek blijft buiten git (eigen locatie).</div>
 
 <style>
   .sec { font-weight: 700; margin: 12px 0 4px; }

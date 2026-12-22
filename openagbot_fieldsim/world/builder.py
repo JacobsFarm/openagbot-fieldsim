@@ -14,9 +14,11 @@ afbeelding RD -> lokaal ENU toe (over een paar km is die op de millimeter; de re
 from __future__ import annotations
 
 import datetime
+import json
 import math
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 import numpy as np
@@ -24,8 +26,8 @@ import numpy as np
 from openagbot_fieldsim.world.geometry import ccw, point_in_polygon, polygon_area
 from openagbot_fieldsim.world.model import Building, Fence, Field, Roof, Surface, Tree, World, load_world
 from openagbot_fieldsim.world.sources import ahn
-from openagbot_fieldsim.world.sources.http import fetch, fetch_features, fetch_json
-from openagbot_fieldsim.world.terrain import Terrain, points_in_polygon
+from openagbot_fieldsim.world.sources.http import fetch, fetch_features, fetch_features_bbox, fetch_json, split_bbox
+from openagbot_fieldsim.world.terrain import Terrain, grid_in_polygon
 
 BGT = "https://api.pdok.nl/lv/bgt/ogc/v1/collections/{c}/items?bbox={bbox}&limit=1000&f=json"
 BRP = "https://api.pdok.nl/rvo/gewaspercelen/ogc/v1/collections/brpgewas/items?bbox={bbox}&limit=1000&f=json"
@@ -47,6 +49,8 @@ BGT_KIND = {
     ("begroeidterreindeel", "houtwal"): "verge", ("begroeidterreindeel", "groenvoorziening"): "verge",
     ("waterdeel", "*"): "water",
 }
+# Percelen uit de wizard (world/new_farm.py): world.json heeft "velden": "gekozen" en houdt die velden; zonder die
+# sleutel komen alle BRP-percelen in het gebied erin.
 SURFACE_ORDER = ["verge", "track", "yard", "paved", "road", "water"]   # later getekend = bovenop
 FIELD_CATEGORIES = ("Bouwland", "Grasland")
 WATER_DEPTH_M = 0.8          # sloot onder het maaiveld langs de rand
@@ -54,6 +58,9 @@ WATER_LEVEL_M = 0.35         # waterpeil onder het maaiveld langs de rand
 
 
 class Builder:
+    SOURCES = {"terrain": "AHN DTM (PDOK WCS)", "surfaces": "BGT (PDOK OGC API)",
+               "buildings": "BGT pand + 3D BAG (api.3dbag.nl)"}
+
     def __init__(self, folder: str, progress: Callable[[str], None] | None = None):
         self.folder = folder
         self.world = load_world(folder, overlay=False)     # alleen de brondata
@@ -69,6 +76,9 @@ class Builder:
         self.rd_to_xy = None
 
     # ------------------------------------------------------------------ hulp
+    def _bgt(self, coll: str) -> list[dict]:
+        return fetch_features_bbox(BGT.replace("{c}", coll), self.ll_bbox, self.cache)
+
     def _xy(self, lonlat_ring):
         f = self.world.frame
         return [f.to_xy(lat, lon) for lon, lat, *_ in lonlat_ring]
@@ -83,11 +93,21 @@ class Builder:
     # ------------------------------------------------------------------ RD -> ENU
     def fit_rd(self):
         """Affiene afbeelding RD -> lokaal xy uit dezelfde BGT-objecten in beide stelsels."""
-        ll = fetch_features(BGT.format(c="pand", bbox=self.ll_bbox), self.cache)[:60]
-        rd = fetch_features(BGT.format(c="pand", bbox=self.ll_bbox) + RD, self.cache)[:60]
-        if len(ll) < 3:
-            ll = fetch_features(BGT.format(c="waterdeel", bbox=self.ll_bbox), self.cache)[:60]
-            rd = fetch_features(BGT.format(c="waterdeel", bbox=self.ll_bbox) + RD, self.cache)[:60]
+        def both(coll, boxes, n):
+            urls = [BGT.format(c=coll, bbox=b) + crs for crs in ("", RD) for b in boxes]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                parts = list(pool.map(lambda u: fetch_features(u, self.cache)[:n], urls))
+            half = len(boxes)
+            return sum(parts[:half], []), sum(parts[half:], [])
+
+        boxes = split_bbox(self.ll_bbox)
+        n = 60
+        if len(boxes) > 1:                       # groot gebied: uit het midden en de hoeken, dan klopt de afbeelding overal
+            boxes, n = self._sample_boxes(), 25
+        ll, rd = both("pand", boxes, n)
+        if len(ll) < 3 * len(boxes):
+            more = both("waterdeel", boxes, n)
+            ll, rd = (ll + more[0], rd + more[1]) if len(boxes) > 1 else more
         # Sleutel = object + registratietijd: de BGT geeft ook oudere versies van hetzelfde object terug
         def key(g):
             p = g["properties"]
@@ -114,22 +134,52 @@ class Builder:
             keep = resid < max(0.05, 3.0 * float(np.median(resid[keep])))
         resid = resid[keep]
         src = [p for p, k in zip(src, keep) if k]
+        self._set_rd(coef)
+        self.log(f"RD gekoppeld met {len(src)} punten, rest-afwijking max {resid.max() * 1000:.1f} mm")
+        return float(resid.max())
+
+    def _sample_boxes(self, half_m: float = 300.0) -> list[str]:
+        """Vijf kleine kaders: het midden en vlak bij elke hoek van het gebied."""
+        x0, y0, x1, y1 = self.xy_bbox
+        spots = [((x0 + x1) / 2, (y0 + y1) / 2)] + [(x, y) for x in (x0 + half_m, x1 - half_m)
+                                                    for y in (y0 + half_m, y1 - half_m)]
+        out = []
+        for x, y in spots:
+            (la0, lo0), (la1, lo1) = (self.world.frame.to_latlon(x + d, y + d) for d in (-half_m, half_m))
+            out.append(f"{lo0:.6f},{la0:.6f},{lo1:.6f},{la1:.6f}")
+        return out
+
+    def _sample_boxes(self, half_m: float = 300.0) -> list[str]:
+        """Vijf kleine kaders: het midden en vlak bij elke hoek van het gebied."""
+        x0, y0, x1, y1 = self.xy_bbox
+        spots = [((x0 + x1) / 2, (y0 + y1) / 2)] + [(x, y) for x in (x0 + half_m, x1 - half_m)
+                                                    for y in (y0 + half_m, y1 - half_m)]
+        out = []
+        for x, y in spots:
+            (la0, lo0), (la1, lo1) = (self.world.frame.to_latlon(x + d, y + d) for d in (-half_m, half_m))
+            out.append(f"{lo0:.6f},{la0:.6f},{lo1:.6f},{la1:.6f}")
+        return out
+
+    def _set_rd(self, coef) -> None:
         self.rd_coef = coef
         self.rd_to_xy = lambda x, y: (coef[0, 0] * x + coef[1, 0] * y + coef[2, 0],
                                       coef[0, 1] * x + coef[1, 1] * y + coef[2, 1])
         inv = np.linalg.inv(np.array([[coef[0, 0], coef[1, 0]], [coef[0, 1], coef[1, 1]]]))
         self.xy_to_rd = lambda x, y: tuple(inv @ np.array([x - coef[2, 0], y - coef[2, 1]]))
-        self.log(f"RD gekoppeld met {len(src)} punten, rest-afwijking max {resid.max() * 1000:.1f} mm")
-        return float(resid.max())
 
     # ------------------------------------------------------------------ AHN
+    def _fetch_dtm(self, bbox, cell: float):
+        """(z, x links, y boven, celgrootte). Voor een groot gebied (cel van 2 m of meer) vragen we AHN op 2 m."""
+        res = 2.0 if cell >= 2.0 else 0.5
+        self.log(f"AHN DTM {res:g} m ophalen: {bbox[2] - bbox[0]:.0f} x {bbox[3] - bbox[1]:.0f} m")
+        return ahn.fetch_dtm(bbox, fetch, os.path.join(self.cache, "ahn"), res, 500.0 if res < 1 else 2000.0)
+
     def terrain(self, cell: float = 1.0) -> Terrain:
         x0, y0, x1, y1 = self.xy_bbox
         rd = [self.xy_to_rd(x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
         rx, ry = [p[0] for p in rd], [p[1] for p in rd]
         bbox = (min(rx) - 2, min(ry) - 2, max(rx) + 2, max(ry) + 2)
-        self.log(f"AHN DTM 0,5 m ophalen: {bbox[2] - bbox[0]:.0f} x {bbox[3] - bbox[1]:.0f} m")
-        z, xl, yt, c = ahn.fetch_dtm(bbox, fetch, os.path.join(self.cache, "ahn"))
+        z, xl, yt, c = self._fetch_dtm(bbox, cell)
         self.ahn_nodata = float(np.isnan(z).mean())
         z = ahn.fill_nodata(z)
         nx = int(math.ceil((x1 - x0) / cell)) + 1
@@ -147,7 +197,7 @@ class Builder:
         a = z[r0, c0] + (z[r0, c0 + 1] - z[r0, c0]) * tc
         b = z[r0 + 1, c0] + (z[r0 + 1, c0 + 1] - z[r0 + 1, c0]) * tc
         out = a + (b - a) * tr
-        self.log(f"reliëf: {nx} x {ny} cellen van {cell} m, NAP {out.min():.2f} tot {out.max():.2f} m, "
+        self.log(f"reliëf: {nx} x {ny} cellen van {cell} m, hoogte {out.min():.2f} tot {out.max():.2f} m, "
                  f"{self.ahn_nodata * 100:.0f} % opgevuld (water, gebouwen)")
         return Terrain(x0, y0, cell, out)
 
@@ -155,7 +205,7 @@ class Builder:
     def surfaces(self) -> list[Surface]:
         out: list[tuple[int, Surface]] = []
         for coll in ("begroeidterreindeel", "onbegroeidterreindeel", "ondersteunendwegdeel", "wegdeel", "waterdeel"):
-            feats = fetch_features(BGT.format(c=coll, bbox=self.ll_bbox), self.cache)
+            feats = self._bgt(coll)
             n = 0
             for g in feats:
                 p = g["properties"]
@@ -176,7 +226,7 @@ class Builder:
 
     # ------------------------------------------------------------------ BRP
     def fields(self) -> list[Field]:
-        feats = fetch_features(BRP.format(bbox=self.ll_bbox), self.cache)
+        feats = fetch_features_bbox(BRP, self.ll_bbox, self.cache)
         out = []
         for g in feats:
             p = g["properties"]
@@ -218,7 +268,7 @@ class Builder:
         Hekken komen ook in `fences` (die tekent de sim).
         """
         kad = []
-        for g in fetch_features(BRK.format(bbox=self.ll_bbox), self.cache):
+        for g in fetch_features_bbox(BRK, self.ll_bbox, self.cache):
             p = g["properties"]
             for ring in _outer_rings(g["geometry"]):
                 xy = self._xy(ring)
@@ -228,7 +278,7 @@ class Builder:
                                 "grootte_m2": p.get("kadastrale_grootte_waarde"),
                                 "polygon": [[round(a, 9), round(b, 9)] for a, b in self._ll(xy)]})
         sch = []
-        for g in fetch_features(BGT.format(c="scheiding_lijn", bbox=self.ll_bbox), self.cache):
+        for g in self._bgt("scheiding_lijn"):
             p = g["properties"]
             if p.get("eind_registratie") or p.get("relatieve_hoogteligging", 0) not in (0, None):
                 continue
@@ -243,8 +293,8 @@ class Builder:
         self.log(f"Kadaster: {len(kad)} percelen, BGT scheidingen: {len(sch)}")
         return {"kadaster": kad, "scheidingen": sch}
 
-    def apply_boundaries(self, w: World) -> None:
-        b = self.boundaries()
+    def apply_boundaries(self, w: World, b: dict | None = None) -> None:
+        b = b or self.boundaries()
         w.extra["kadaster"] = b["kadaster"]
         w.extra["scheidingen"] = b["scheidingen"]
         w.fences = []                    # een echte wereld: hekken komen alleen uit de BGT
@@ -262,7 +312,7 @@ class Builder:
 
     # ------------------------------------------------------------------ gebouwen
     def buildings(self) -> list[Building]:
-        feats = fetch_features(BGT.format(c="pand", bbox=self.ll_bbox), self.cache)
+        feats = self._bgt("pand")
         heights = self._bag3d_heights()
         out = []
         for g in feats:
@@ -283,7 +333,18 @@ class Builder:
     def _bag3d_heights(self) -> dict:
         x0, y0, x1, y1 = self.xy_bbox
         rd = [self.xy_to_rd(x, y) for x, y in ((x0, y0), (x1, y1), (x1, y0), (x0, y1))]
-        bbox = f"{min(p[0] for p in rd):.0f},{min(p[1] for p in rd):.0f},{max(p[0] for p in rd):.0f},{max(p[1] for p in rd):.0f}"
+        a0, b0, a1, b1 = min(p[0] for p in rd), min(p[1] for p in rd), max(p[0] for p in rd), max(p[1] for p in rd)
+        nx, ny = (1, 1) if max(a1 - a0, b1 - b0) <= 2600 else (math.ceil((a1 - a0) / 1300), math.ceil((b1 - b0) / 1300))
+        boxes = [f"{a0 + (a1 - a0) * i / nx:.0f},{b0 + (b1 - b0) * j / ny:.0f},"
+                 f"{a0 + (a1 - a0) * (i + 1) / nx:.0f},{b0 + (b1 - b0) * (j + 1) / ny:.0f}"
+                 for j in range(ny) for i in range(nx)]
+        out: dict = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for part in pool.map(self._bag3d_page, boxes):
+                out.update(part)
+        return out
+
+    def _bag3d_page(self, bbox: str) -> dict:
         out = {}
         url = BAG3D.format(bbox=bbox)
         try:
@@ -323,28 +384,34 @@ class Builder:
         return Building(f"pand_{n}", f"pand {n}", kind, self._ll(_simplify(xy, 0.3)), round(h, 2), Roof("flat"))
 
     # ------------------------------------------------------------------ alles
-    def build(self, cell: float = 1.0) -> World:
+    def build(self, cell: float | None = None) -> World:
         w = self.world
+        cell = cell or grid_cell(self.xy_bbox)
         self.fit_rd()
-        terrain = self.terrain(cell)
-        surfaces = self.surfaces()
-        fields = self.fields()
-        buildings = self.buildings()
+        chosen = w.extra.get("velden") == "gekozen"       # in de wizard aangetikt: niet vervangen, geen buren erbij
+        # Vooral wachten op de kaartdiensten: naast elkaar ophalen scheelt meer dan de helft van de tijd
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            jobs = [pool.submit(fn) for fn in (lambda: self.terrain(cell), self.surfaces, self.buildings, self.boundaries,
+                                               lambda: w.fields if chosen else self.fields())]
+            terrain, surfaces, buildings, bounds, fields = [j.result() for j in jobs]
         terrain = self._carve_water(terrain, surfaces)
         terrain.save(os.path.join(self.folder, "terrain.npz"))
         today = datetime.date.today().isoformat()
-        w.terrain = {"type": "grid", "file": "terrain.npz", "cell_m": cell, "source": "AHN DTM 0,5 m (PDOK)"}
+        w.terrain = {"type": "grid", "file": "terrain.npz", "cell_m": cell, "source": self.SOURCES["terrain"]}
         w.surfaces, w.fields, w.buildings = surfaces, fields, buildings
         w.trees = []
         w.fences = []
-        self.apply_boundaries(w)
-        if not fields:
+        w.ditches = self.ditches()
+        self.apply_boundaries(w, bounds)
+        if not fields and not chosen:
             fields = self._fields_from_kadaster(w)
             w.fields = fields
-        w.sources.update({k: {"source": v, "downloaded": today} for k, v in (
-            ("terrain", "AHN DTM 0,5 m (PDOK WCS)"), ("surfaces", "BGT (PDOK OGC API)"),
-            ("fields", "BRP gewaspercelen (PDOK OGC API)"), ("buildings", "BGT pand + 3D BAG (api.3dbag.nl)"))})
-        if w.start_pose is None or w.sources.get("start_pose") == "auto":
+        w.sources.update({k: {"source": v, "downloaded": today} for k, v in self.SOURCES.items()})
+        if not chosen:
+            w.sources["fields"] = {"source": "BRP gewaspercelen (PDOK OGC API)", "downloaded": today}
+        if w.extra.get("erf"):
+            w.start_pose = self._yard_pose(w)
+        elif w.start_pose is None or w.sources.get("start_pose") == "auto":
             pose = self._start_pose(w, terrain)
             if pose is not None:
                 w.start_pose = pose
@@ -352,6 +419,37 @@ class Builder:
         w.save(self.folder)
         self.log(f"klaar: {len(fields)} percelen, {len(surfaces)} vlakken, {len(buildings)} gebouwen")
         return w
+
+    def ditches(self) -> list:
+        return []                                # Nederland: sloten zitten als watervlak in de BGT
+
+    def _yard_pose(self, w: World):
+        """Startplek waar de boer zijn erf aantikte; staat daar een gebouw of water, dan de dichtstbijzijnde vrije plek."""
+        from shapely.geometry import LineString, Point, Polygon
+        from shapely.ops import unary_union
+        from openagbot_fieldsim.world.geometry import longest_edge
+        from openagbot_fieldsim.world.model import Pose
+        w.__post_init__()
+        x0, y0 = w.frame.to_xy(*w.extra["erf"])
+        here = Point(x0, y0)
+        near = [Polygon(b.xy) for b in w.buildings if len(b.xy) >= 3]
+        near += [Polygon(s.xy) for s in w.surfaces if s.kind in ("water", "road") and len(s.xy) >= 3]
+        near += [LineString(d.xy).buffer(d.width_m / 2) for d in w.ditches if len(d.xy) >= 2]
+        blocked = unary_union([g.buffer(3.0) for g in near if g.distance(here) < 80.0])
+        spot = (x0, y0)
+        for i in range(1500):                    # spiraal naar buiten, tot ca. 60 m
+            r, a = 1.55 * math.sqrt(i), i * 2.399963
+            p = (x0 + r * math.cos(a), y0 + r * math.sin(a))
+            if not blocked.intersects(Point(p)):
+                spot = p
+                break
+        heading = 0.0                            # evenwijdig aan het dichtstbijzijnde gebouw
+        if w.buildings:
+            b = min(w.buildings, key=lambda b: math.dist(b.xy[0], spot))
+            i, _ = longest_edge(b.xy)
+            (ax, ay), (bx, by) = b.xy[i], b.xy[(i + 1) % len(b.xy)]
+            heading = round(math.degrees(math.atan2(bx - ax, by - ay)) % 360.0, 1)
+        return Pose(*w.frame.to_latlon(*spot), heading)
 
     def _start_pose(self, w: World, terrain: Terrain):
         """Startplek op het grootste erf: het punt dat het verst van de rand ligt, op vlak terrein, niet bij water."""
@@ -369,14 +467,21 @@ class Builder:
             xy = yard.xy
             x0, y0, x1, y1 = _bbox(xy)
             best = None
-            for gx in np.arange(x0, x1, 2.0):
-                for gy in np.arange(y0, y1, 2.0):
-                    if not point_in_polygon(gx, gy, xy) or w.surface_at(gx, gy) != "yard":
-                        continue
-                    d = min(distance_to_segment(gx, gy, a, b) for a, b in zip(xy, xy[1:] + xy[:1]))
-                    slope = abs(terrain.height(gx + 1.5, gy) - terrain.height(gx - 1.5, gy)) +                         abs(terrain.height(gx, gy + 1.5) - terrain.height(gx, gy - 1.5))
-                    if d > 2.5 and slope < 0.15 and (best is None or d > best[0]):
-                        best = (d, gx, gy)
+            xs, ys = np.arange(x0, x1, 2.0), np.arange(y0, y1, 2.0)
+            # een BGT-vlak loopt soms ver buiten het opgehaalde gebied door: daar is geen reliëf, dus ook geen startplek
+            xs = xs[(xs >= terrain.x0) & (xs <= terrain.x0 + (terrain.nx - 1) * terrain.cell)]
+            ys = ys[(ys >= terrain.y0) & (ys <= terrain.y0 + (terrain.ny - 1) * terrain.cell)]
+            if not len(xs) or not len(ys):
+                continue
+            for i, j in np.argwhere(grid_in_polygon(xs, ys, xy).T):
+                gx, gy = xs[i], ys[j]
+                if w.surface_at(gx, gy) != "yard":
+                    continue
+                d = min(distance_to_segment(gx, gy, a, b) for a, b in zip(xy, xy[1:] + xy[:1]))
+                slope = (abs(terrain.height(gx + 1.5, gy) - terrain.height(gx - 1.5, gy))
+                         + abs(terrain.height(gx, gy + 1.5) - terrain.height(gx, gy - 1.5)))
+                if d > 2.5 and slope < 0.15 and (best is None or d > best[0]):
+                    best = (d, gx, gy)
             if best:
                 i, _ = __import__("openagbot_fieldsim.world.geometry", fromlist=["longest_edge"]).longest_edge(xy)
                 (ax, ay), (bx, by) = xy[i], xy[(i + 1) % len(xy)]
@@ -388,23 +493,40 @@ class Builder:
         """Water ligt in AHN als 'geen data'; graaf het uit tot onder het maaiveld langs de rand."""
         z = terrain.z.astype(np.float64)
         nx, ny, c = terrain.nx, terrain.ny, terrain.cell
-        gx, gy = np.meshgrid(terrain.x0 + np.arange(nx) * c, terrain.y0 + np.arange(ny) * c)
         for s in surfaces:
             if s.kind != "water":
                 continue
             xy = ccw([self.world.frame.to_xy(*p) for p in s.polygon])
             xs, ys = [p[0] for p in xy], [p[1] for p in xy]
-            sel = (gx >= min(xs) - c) & (gx <= max(xs) + c) & (gy >= min(ys) - c) & (gy <= max(ys) + c)
-            if not sel.any():
+            # alleen het stukje raster rond dit vlak (een groot gebied heeft duizenden watervlakken)
+            i0, i1 = max(0, int((min(xs) - terrain.x0) // c)), min(nx, int((max(xs) - terrain.x0) // c) + 2)
+            j0, j1 = max(0, int((min(ys) - terrain.y0) // c)), min(ny, int((max(ys) - terrain.y0) // c) + 2)
+            if i0 >= i1 or j0 >= j1:
                 continue
-            inside = points_in_polygon(gx[sel], gy[sel], xy)
+            inside = grid_in_polygon(terrain.x0 + np.arange(i0, i1) * c, terrain.y0 + np.arange(j0, j1) * c, xy)
             rim = np.array([terrain.height(x, y) for x, y in xy])
             edge = float(np.median(rim)) if len(rim) else 0.0
-            zs = z[sel]
+            zs = z[j0:j1, i0:i1]                    # een venster op z: hier schrijven is in z schrijven
             zs[inside] = np.minimum(zs[inside], edge - WATER_DEPTH_M)
-            z[sel] = zs
             s.level_m = round(edge - WATER_LEVEL_M, 3)
         return Terrain(terrain.x0, terrain.y0, c, z)
+
+
+def grid_cell(xy_bbox) -> float:
+    """Celgrootte van het reliëf: 1 m, en grover zodra het gebied te groot wordt voor een soepele simulatie."""
+    x0, y0, x1, y1 = xy_bbox
+    km2 = (x1 - x0) * (y1 - y0) / 1e6
+    return 1.0 if km2 <= 5.0 else 2.0 if km2 <= 24.0 else 3.0
+
+
+def make_builder(folder: str, progress: Callable[[str], None] | None = None) -> Builder:
+    """De bouwer die bij de plek past: world.json zegt het land (de wizard zet het), standaard Nederland."""
+    with open(os.path.join(folder, "world.json"), encoding="utf-8") as fh:
+        land = json.load(fh).get("land")
+    if land in ("VL", "WA"):
+        from openagbot_fieldsim.world.builder_be import FlandersBuilder, WalloniaBuilder
+        return (FlandersBuilder if land == "VL" else WalloniaBuilder)(folder, progress)
+    return Builder(folder, progress)
 
 
 # ---------------------------------------------------------------------- geometrie
@@ -502,7 +624,7 @@ def main(argv=None):
         print(__doc__)
         return
     folder = args[0] if os.path.isdir(args[0]) else os.path.join(load_settings().worlds_dir, args[0])
-    b = Builder(folder)
+    b = make_builder(folder)
     if "--boundaries" in args:          # alleen Kadaster + BGT-scheidingen toevoegen aan een gebouwde wereld
         b.apply_boundaries(b.world)
         b.world.save(folder)

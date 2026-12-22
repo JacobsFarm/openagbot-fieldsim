@@ -172,6 +172,28 @@ def points_in_polygon(px: np.ndarray, py: np.ndarray, poly) -> np.ndarray:
     return inside
 
 
+def grid_in_polygon(px: np.ndarray, py: np.ndarray, poly) -> np.ndarray:
+    """points_in_polygon voor een heel raster met oplopende kolommen `px` en rijen `py`: zelfde uitkomst, veel sneller.
+
+    Elke zijde klapt op de rijen die hij kruist alle cellen links van het snijpunt om. Per rij is dus alleen te tellen
+    hoeveel snijpunten er rechts van een cel liggen. Een vlak kost zo (zijden x gekruiste rijen) in plaats van
+    (zijden x alle cellen); dat scheelt minuten bij een streek met duizenden wegvlakken.
+    """
+    a = np.asarray(poly, dtype=float)
+    b = np.roll(a, 1, axis=0)
+    # rijen met min(y) <= py < max(y): hetzelfde als (yi > py) != (yj > py)
+    lo = np.searchsorted(py, np.minimum(a[:, 1], b[:, 1]), side="left")
+    n = np.searchsorted(py, np.maximum(a[:, 1], b[:, 1]), side="left") - lo
+    edge = np.repeat(np.arange(len(a)), n)
+    row = np.arange(len(edge)) - np.repeat(np.cumsum(n) - n, n) + lo[edge]
+    xi, yi, xj, yj = a[edge, 0], a[edge, 1], b[edge, 0], b[edge, 1]
+    left = np.searchsorted(px, (xj - xi) * (py[row] - yi) / (yj - yi) + xi, side="left")   # aantal px < snijpunt
+    width = len(px) + 1
+    hits = np.bincount(row * width + left, minlength=len(py) * width).reshape(len(py), width)
+    right_of = np.cumsum(hits[:, ::-1], axis=1)[:, ::-1][:, 1:]
+    return (right_of & 1).astype(bool)
+
+
 def _flatten(z, gx, gy, poly, edge) -> None:
     """Maak een vlak (erf) waterpas op zijn gemiddelde hoogte, met een zachte overgang van `edge` meter."""
     xs, ys = zip(*poly)

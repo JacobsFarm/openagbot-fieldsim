@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import math
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -59,38 +60,57 @@ def fetch_dtm(rd_bbox, fetch, cache_dir, cell: float = 0.5, tile_m: float = 500.
     y1 = math.ceil(rd_bbox[3] / cell) * cell
     w, h = int(round((x1 - x0) / cell)), int(round((y1 - y0) / cell))
     z = np.full((h, w), np.nan, dtype=np.float32)
+    jobs = []
     ty = y1
     while ty > y0 + 1e-6:
         by = max(y0, ty - tile_m)
         tx = x0
         while tx < x1 - 1e-6:
             bx = min(x1, tx + tile_m)
-            data = fetch(WCS.format(cov=coverage, x0=tx, x1=bx, y0=by, y1=ty), cache_dir)
+            url = WCS.format(cov=coverage, x0=tx, x1=bx, y0=by, y1=ty)
+            if cell > 0.5:                       # de dekking is 0,5 m; PDOK verkleint hem zelf
+                url += f"&SCALEFACTOR={0.5 / cell:g}"
+            jobs.append(url)
+            tx = bx
+        ty = by
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for data in pool.map(lambda u: fetch(u, cache_dir), jobs):
             t, tl, tt, tc = read_float_geotiff(data)
             r0 = int(round((y1 - tt) / cell))
             c0 = int(round((tl - x0) / cell))
             rh, cw = min(t.shape[0], h - r0), min(t.shape[1], w - c0)
             z[r0:r0 + rh, c0:c0 + cw] = t[:rh, :cw]
-            tx = bx
-        ty = by
     return z, x0, y1, cell
 
 
 def fill_nodata(z: np.ndarray, max_iter: int = 400) -> np.ndarray:
-    """Gaten (gebouwen, water) opvullen met het gemiddelde van de buren, van de rand naar binnen."""
-    z = z.copy()
-    if not np.isnan(z).any():
-        return z
-    if np.isnan(z).all():
+    """Gaten (gebouwen, water) opvullen met het gemiddelde van de buren, van de rand naar binnen.
+
+    Elke ronde vult één ring cellen. Alleen die ring wordt bekeken, niet het hele raster: een meer van 200 m breed kost
+    honderden rondes en het raster telt al gauw tien miljoen cellen.
+    """
+    gaps = np.isnan(z)
+    if not gaps.any():
+        return z.copy()
+    if gaps.all():
         return np.zeros_like(z)
+    p = np.pad(z, 1, constant_values=np.nan)            # een rand zonder data, dan heeft elke cel vier buren
+    flat, w = p.ravel(), p.shape[1]
+    inner = np.zeros(p.shape, dtype=bool)
+    inner[1:-1, 1:-1] = True
+    inner = inner.ravel()
+    around = np.array([[-w], [w], [-1], [1]])
+    ring = np.flatnonzero(np.isnan(flat) & inner)
     for _ in range(max_iter):
-        nan = np.isnan(z)
-        if not nan.any():
-            break
-        p = np.pad(z, 1, mode="edge")
-        stack = np.stack([p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]])
+        stack = flat[ring + around]
         cnt = (~np.isnan(stack)).sum(axis=0)
-        mean = np.where(cnt > 0, np.nansum(stack, axis=0) / np.maximum(cnt, 1), np.nan)
-        z[nan] = mean[nan]
-    z[np.isnan(z)] = float(np.nanmean(z))
-    return z
+        ok = cnt > 0
+        filled = ring[ok]
+        if not len(filled):
+            break
+        flat[filled] = np.nansum(stack[:, ok], axis=0) / cnt[ok]
+        ring = np.unique(filled + around)               # de volgende ring: lege buren van wat net gevuld is
+        ring = ring[np.isnan(flat[ring]) & inner[ring]]
+    out = p[1:-1, 1:-1].copy()
+    out[np.isnan(out)] = float(np.nanmean(out))
+    return out

@@ -131,12 +131,12 @@ class SimApp:
         """Wereld uit kaarten bouwen (PDOK) in een achtergrondthread; voortgang in build_status."""
         if self.build_status["running"]:
             raise RuntimeError("er wordt al een wereld gebouwd")
-        from openagbot_fieldsim.world.builder import Builder
+        from openagbot_fieldsim.world.builder import make_builder
         st = self.build_status = {"running": True, "world": name, "log": [], "error": None}
 
         def run():
             try:
-                Builder(os.path.join(self.settings.worlds_dir, name), progress=st["log"].append).build()
+                make_builder(os.path.join(self.settings.worlds_dir, name), progress=st["log"].append).build()
                 if self.settings.world == name:
                     self.load(name)
             except Exception as e:          # noqa: BLE001 - de UI moet de fout zien

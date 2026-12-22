@@ -6,7 +6,7 @@
   import UpdateBanner from './UpdateBanner.svelte';
 
   let { worlds = [], current = '', defaultWorld = '', onDefault, scene = null, sim = null, loading = false, settings, onSet, onStart, onWorld,
-    onEdit } = $props();
+    onEdit, onNew } = $props();
   let view = $state('wereld');           // rechterkolom: wereld | instellingen | besturing
 
   const world = $derived(worlds.find((w) => w.name === current));
@@ -31,6 +31,9 @@
       <button class="go" onclick={onStart} disabled={loading || !scene}>
         <Icon name="play" size={22} />
         <span><b>Start simulatie</b><small>{world?.label ?? '...'}</small></span>
+      </button>
+      <button class="item" onclick={onNew} title="Zoek je bedrijf en tik je velden aan (Nederland en België)">
+        <Icon name="plus" /><span>Nieuwe boerderij</span><Icon name="arrow" size={16} />
       </button>
       <button class="item" onclick={onEdit} disabled={loading || !scene}
         title="Velden, sloten, dijken, doorgangen, verboden gebieden en nesten tekenen; AgOpenGPS inlezen">
@@ -86,7 +89,7 @@
           <div><b class="num">{scene.nests?.length ?? 0}</b><span>nesten</span></div>
         </div>
       {/if}
-      <div class="tiny muted">Een eigen plek toevoegen (kaarten van PDOK, AHN en 3D BAG) kan in de sim onder Wereld.</div>
+      <div class="tiny muted">Je eigen bedrijf toevoegen? Kies "Nieuwe boerderij" en tik je velden aan op de kaart.</div>
     {:else if view === 'instellingen'}
       <div class="head">Instellingen</div>
       <SettingsPanel {settings} {onSet} />
@@ -121,6 +124,7 @@
   nav button:nth-child(3) { animation-delay: 0.1s; }
   nav button:nth-child(4) { animation-delay: 0.15s; }
   nav button:nth-child(5) { animation-delay: 0.2s; }
+  nav button:nth-child(6) { animation-delay: 0.25s; }
   nav button span { flex: 1; }
   nav .item:hover, nav .item.active { transform: translateX(6px); }
   nav .go { min-height: 72px; background: var(--accent); color: var(--accent-ink); border-color: var(--accent); margin-bottom: 10px; }

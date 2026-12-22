@@ -476,6 +476,7 @@ class World:
 
     def __post_init__(self):
         self._grid = None
+        self._building_cells = None
         self.frame = LocalFrame(*self.origin)
         for layer, (_, prefix) in LAYERS.items():        # in het geheugen gemaakte objecten: ook een id
             for i, obj in enumerate(getattr(self, layer)):
@@ -574,6 +575,28 @@ class World:
             self._grid = SurfaceGrid(self)
         hit = self._grid.lookup(x, y)
         return hit if hit is not None else self._surface_at_slow(x, y)
+
+    def building_at(self, x: float, y: float) -> Building | None:
+        """Gebouw waar (x, y) in ligt, of None.
+
+        Via vakken van 50 m (eenmalig opgebouwd): een streek heeft duizenden gebouwen en de fysica vraagt dit voor
+        elk wiel, 1000 keer per seconde.
+        """
+        c = 50.0
+        if self._building_cells is None:
+            cells: dict[tuple[int, int], list[Building]] = {}
+            for b in self.buildings:
+                if len(b.xy) < 3:
+                    continue
+                xs, ys = [p[0] for p in b.xy], [p[1] for p in b.xy]
+                for i in range(math.floor(min(xs) / c), math.floor(max(xs) / c) + 1):
+                    for j in range(math.floor(min(ys) / c), math.floor(max(ys) / c) + 1):
+                        cells.setdefault((i, j), []).append(b)
+            self._building_cells = cells
+        for b in self._building_cells.get((math.floor(x / c), math.floor(y / c)), ()):
+            if point_in_polygon(x, y, b.xy):
+                return b
+        return None
 
     def _surface_at_slow(self, x: float, y: float) -> str:
         for p in self.crossings():
@@ -777,7 +800,7 @@ class SurfaceGrid:
     def __init__(self, world: "World"):
         import numpy as np
         from openagbot_fieldsim.world.geometry import bbox
-        from openagbot_fieldsim.world.terrain import points_in_polygon
+        from openagbot_fieldsim.world.terrain import grid_in_polygon
         x0, y0, x1, y1 = bbox(world.area_xy)
         m = world.margin_m
         c = self.CELL
@@ -787,7 +810,7 @@ class SurfaceGrid:
         self.kinds = ["grass", "field", *sorted(SURFACE_KINDS)]
         code = {k: i for i, k in enumerate(self.kinds)}
         g = np.zeros((self.ny, self.nx), dtype=np.uint8)
-        gx, gy = np.meshgrid(self.x0 + (np.arange(self.nx) + 0.5) * c, self.y0 + (np.arange(self.ny) + 0.5) * c)
+        px, py = self.x0 + (np.arange(self.nx) + 0.5) * c, self.y0 + (np.arange(self.ny) + 0.5) * c
 
         def paint(poly, value):
             xs, ys = [p[0] for p in poly], [p[1] for p in poly]
@@ -795,7 +818,7 @@ class SurfaceGrid:
             j0, j1 = max(0, int((min(ys) - self.y0) / c)), min(self.ny, int((max(ys) - self.y0) / c) + 2)
             if i0 >= i1 or j0 >= j1:
                 return
-            sub = points_in_polygon(gx[j0:j1, i0:i1], gy[j0:j1, i0:i1], poly)
+            sub = grid_in_polygon(px[i0:i1], py[j0:j1], poly)
             g[j0:j1, i0:i1][sub] = value
 
         for s in world.surfaces:
@@ -820,7 +843,7 @@ class SurfaceGrid:
                 nx_, ny_ = -dy / ll * r, dx / ll * r
                 paint([(a[0] + nx_, a[1] + ny_), (b[0] + nx_, b[1] + ny_), (b[0] - nx_, b[1] - ny_),
                        (a[0] - nx_, a[1] - ny_)], code["track"])
-        self.g = g.tolist()
+        self.g = [row.tobytes() for row in g]   # bytes: 1 byte per cel, en indexeren geeft meteen een int
 
     def lookup(self, x: float, y: float):
         i = int((x - self.x0) / self.CELL)

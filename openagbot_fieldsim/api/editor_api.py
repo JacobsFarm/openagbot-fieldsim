@@ -36,6 +36,10 @@ from openagbot_fieldsim.world.model import (DIKE_MODES, LANE_SURFACES, LAYERS, P
 
 AERIAL = ("https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
           "&LAYERS=Actueel_orthoHR&STYLES=&CRS=EPSG:4326&FORMAT=image/jpeg&BBOX={bbox}&WIDTH={w}&HEIGHT={h}")
+AERIAL_VL = ("https://geo.api.vlaanderen.be/OMWRGBMRVL/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+             "&LAYERS=Ortho&STYLES=&CRS=EPSG:4326&FORMAT=image/jpeg&BBOX={bbox}&WIDTH={w}&HEIGHT={h}")
+AERIAL_WA = ("https://geoservices.wallonie.be/arcgis/rest/services/IMAGERIE/ORTHO_LAST/MapServer/export"
+             "?bbox={bbox}&bboxSR=4326&imageSR=4326&size={w},{h}&format=jpg&f=image")
 
 # laag -> naam, soort geometrie, bewerkbaar, eigenschappen [sleutel, label, type, standaard, keuzes]
 SCHEMA = {
@@ -585,7 +589,7 @@ def register(app: FastAPI, sim_app) -> None:
     # ------------------------------------------------------------------ luchtfoto
     @app.get("/api/editor/aerial")
     def aerial(x0: float, y0: float, x1: float, y1: float, px: int = 1600):
-        """Luchtfoto van PDOK voor dit stuk (alleen het kader gaat naar PDOK); gecachet in worlds/<naam>/cache."""
+        """Luchtfoto (PDOK, Vlaanderen of Wallonië) voor dit stuk (alleen het kader gaat naar die dienst); gecachet in worlds/<naam>/cache."""
         from openagbot_fieldsim.world.sources.http import fetch
         w = world()
         f = w.frame
@@ -597,7 +601,14 @@ def register(app: FastAPI, sim_app) -> None:
         px = max(256, min(2048, int(px)))          # PDOK weigert grotere beelden; de UI vraagt tegels
         wpx = px if x1 - x0 >= y1 - y0 else max(64, int(px * (x1 - x0) / (y1 - y0)))
         hpx = px if y1 - y0 >= x1 - x0 else max(64, int(px * (y1 - y0) / (x1 - x0)))
-        url = AERIAL.format(bbox=f"{la0:.7f},{lo0:.7f},{la1:.7f},{lo1:.7f}", w=wpx, h=hpx)
+        land = w.extra.get("land", "NL")
+        if land == "WA":                           # ArcGIS wil vierkante pixels in graden, anders verschuift het kader
+            wpx, hpx = (px, max(64, round(px * (la1 - la0) / (lo1 - lo0)))) if lo1 - lo0 >= la1 - la0 else (
+                max(64, round(px * (lo1 - lo0) / (la1 - la0))), px)
+            url = AERIAL_WA.format(bbox=f"{lo0:.7f},{la0:.7f},{lo1:.7f},{la1:.7f}", w=wpx, h=hpx)
+        else:
+            url = (AERIAL_VL if land == "VL" else AERIAL).format(
+                bbox=f"{la0:.7f},{lo0:.7f},{la1:.7f},{lo1:.7f}", w=wpx, h=hpx)
         import hashlib
         cdir = os.path.join(w.folder, "cache", "luchtfoto")
         cpath = os.path.join(cdir, hashlib.sha1(url.encode("utf-8")).hexdigest()[:20] + ".jpg")
@@ -611,8 +622,8 @@ def register(app: FastAPI, sim_app) -> None:
             except RuntimeError as e:
                 raise HTTPException(502, f"luchtfoto ophalen mislukt: {e}")
             if data[:3] != b"\xff\xd8\xff":            # een foutmelding van PDOK (xml) nooit bewaren
-                why = "buiten Nederland?" if b"too" not in data[:400] else "beeld te groot"
-                raise HTTPException(502, f"PDOK gaf geen foto terug ({why})")
+                why = "buiten het gebied van deze kaart?" if b"too" not in data[:400] else "beeld te groot"
+                raise HTTPException(502, f"de kaartdienst gaf geen foto terug ({why})")
             os.makedirs(cdir, exist_ok=True)
             with open(cpath, "wb") as fh:
                 fh.write(data)

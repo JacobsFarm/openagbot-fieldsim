@@ -416,10 +416,10 @@
     if (!aerialOn) { redraw(); return; }
     const a = st.area, xs = a.map((p) => p[0]), ys = a.map((p) => p[1]);
     const m = st.margin_m;
-    busy = 'luchtfoto ophalen (PDOK)...';
+    busy = 'luchtfoto ophalen...';
     try {
       aerial = await loadAerialTiles(Math.min(...xs) - m, Math.min(...ys) - m, Math.max(...xs) + m, Math.max(...ys) + m,
-        { onProgress: (k, n) => { busy = `luchtfoto ophalen (PDOK) ${k}/${n}...`; } });
+        { onProgress: (k, n) => { busy = `luchtfoto ophalen ${k}/${n}...`; } });
     } catch (err) { say(`Luchtfoto: ${String(err.message || err)}`, 'fout'); aerialOn = false; }
     busy = '';
     redraw();
@@ -879,7 +879,7 @@
     <label class="chk" title="Snappen aan randen"><input type="checkbox" bind:checked={snapOpt.edge} />rand</label>
     <label class="chk" title="Snappen aan het raster"><input type="checkbox" bind:checked={snapOpt.grid} onchange={redraw} />raster
       <input class="mini" type="number" min="0.1" max="50" step="0.1" bind:value={snapOpt.gridM} onchange={redraw} /></label>
-    <button class:active={aerialOn} onclick={toggleAerial} title="Luchtfoto van PDOK als achtergrond">Luchtfoto</button>
+    <button class:active={aerialOn} onclick={toggleAerial} title="Luchtfoto als achtergrond">Luchtfoto</button>
     <span class="grow"></span>
     <button onclick={suggest} title="Doorgangen voorstellen: plekken waar twee gebieden zonder sloot of hek aan elkaar grenzen">Voorstel doorgangen</button>
     <button onclick={findAllSections} title="Op elk rijpad: waar het een sloot, weg, hek of dijk kruist een stuk dam/oversteek/hek maken, en losse doorgangen die op de lijn liggen in het rijpad opnemen">Oversteken in rijpaden</button>
