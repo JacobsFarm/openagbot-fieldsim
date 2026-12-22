@@ -7,6 +7,8 @@
   import FieldMap2D from './components/FieldMap2D.svelte';
   import FleetPanel from './components/FleetPanel.svelte';
   import Icon from './components/Icon.svelte';
+  import Legend from './components/Legend.svelte';
+  import MissionProgress from './components/MissionProgress.svelte';
   import ImplementPanel from './components/ImplementPanel.svelte';
   import MainMenu from './components/MainMenu.svelte';
   import MiniMap from './components/MiniMap.svelte';
@@ -18,6 +20,7 @@
   import WorldPanel from './components/WorldPanel.svelte';
   import { loadAerialTiles } from './lib/aerial.js';
   import { agbot, connectState, get, getTerrain, post } from './lib/api.js';
+  import { legend, missionProgress } from './lib/marks.js';
   import { CAMERA_MODES, QUALITY, World3D } from './lib/scene/world3d.js';
   import { applySettings, loadSettings, saveSettings } from './lib/settings.js';
 
@@ -61,6 +64,9 @@
   let lastFleetSeq = null;
   let planVersion = null;
   let wasPaused = false;
+  let missie = $state.raw(null);         // voortgang van de missievolger op de robot (/api/missie/live)
+  let queue = $state.raw([]);            // wachtrij van het missiepaneel (nummers op de kaart)
+  let topH = $state(0);                  // hoogte van het kaartje linksboven: dok en paneel beginnen eronder
   let implements_ = $state.raw([]);      // catalogus van aanbouwdelen
   let implementId = $state(null);
   let keys = new Set();
@@ -74,7 +80,8 @@
     ['replay', 'Replay', 'replay'], ['storingen', 'Storingen', 'fault'], ['console', 'Console', 'console'],
     ['wereld', 'Wereld', 'world']];
   const viewToggles = [['boundaries', 'Perceelgrenzen'], ['labels', 'Veldnamen'], ['nogo', 'Sloten markeren'],
-    ['farm', 'Doorgangen, zones, slootzone'], ['aerial', 'Luchtfoto (PDOK)']];
+    ['farm', 'Doorgangen, zones, slootzone'], ['aerial', 'Luchtfoto (PDOK)'],
+    ['legend', 'Legenda van de missie (L)']];
 
   // Terrein in beeld op 1 m (zelfde raster als de fysica) als de wereld dat toelaat, anders grover
   function terrainCell(s) {
@@ -199,6 +206,12 @@
     } catch (err) { console.warn('OpenAgbot-status', err); ab = null; }
   }
 
+  // Voortgang van een veldmissie: alleen vragen zolang hij rijdt (of net klaar is)
+  async function pollMissie() {
+    if (!ab?.missie_actief) { if (missie) missie = null; return; }
+    try { missie = (await agbot(st.agbot.url, '/api/missie/live?spoor_vanaf=1000000000')).missie; } catch { /* volgende keer */ }
+  }
+
   // Handmatig rijden met de pijltjes (via de echte API, dus met dodemansknop): zolang een toets vast zit
   // stuurt de UI 10x per seconde een commando, zoals de webinterface van de robot.
   async function refreshWorlds() {
@@ -229,6 +242,8 @@
     if (paused) return;
     if (down && !e.repeat) {
       if (k === 'c') { pickCam(CAMERA_MODES[(CAMERA_MODES.indexOf(camMode) + 1) % CAMERA_MODES.length]); return; }
+      if (k === 'l') { set('legend', !settings.legend); return; }
+      if (map2d && (k === '+' || k === '=' || k === '-')) { mapRef?.zoom(k === '-' ? 1 / 1.4 : 1.4); return; }
       if (k === 'm') { map2d = !map2d; return; }
       if (k === 'p') { post('/api/sim/pause', { paused: !st?.paused }).catch(() => {}); return; }
       if (k === 'h') { set('hud', !settings.hud); return; }
@@ -329,10 +344,11 @@
     const t2 = setInterval(driveTick, 100);
     const t3 = setInterval(() => { if (w3d && camMode !== w3d.mode) camMode = w3d.mode; }, 300);
     const t4 = setInterval(pollTargets, 1000);
+    const t5 = setInterval(pollMissie, 700);
     const kd = (e) => onKey(e, true), ku = (e) => onKey(e, false);
     window.addEventListener('keydown', kd);
     window.addEventListener('keyup', ku);
-    return () => { clearInterval(t1); clearInterval(t2); clearInterval(t3); clearInterval(t4);
+    return () => { clearInterval(t1); clearInterval(t2); clearInterval(t3); clearInterval(t4); clearInterval(t5);
       window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku); };
   });
   onDestroy(() => { stopState?.(); w3d?.dispose(); });
@@ -372,7 +388,7 @@
   const status = $derived(
     r?.stuck ? `vast: ${r.stuck}`
       : ab?.ab_active ? (ab.ab_message || ab.ab_state)
-        : ab?.missie_actief ? (ab.missie_message || ab.missie_state)
+        : ab?.missie_actief ? (missie?.segment_label ? `rijdt missie · ${missie.segment_label}` : ab.missie_message || ab.missie_state)
         : ab?.navigator_active ? (ab.nav_message || ab.nav_state)
         : ab?.geofence && (!ab.geofence.vooruit || !ab.geofence.achteruit) ? `geofence van de robot: ${ab.geofence.reden}`
         : ab?.missie_state === 'FOUT' ? ab.missie_message
@@ -390,7 +406,17 @@
     const start = Math.max(0, Math.min(currentIdx - 5, order.length - 14));
     return order.slice(start, start + 14).map((b, i) => ({ b, i: start + i }));
   });
-  const title = $derived(mission ? scene?.fields.find((f) => f.id === mission.field_id)?.name : scene?.label);
+  // Hoe ver de robot in de getekende missie is; null als hij een andere missie rijdt dan er op de kaart staat
+  const progress = $derived(missionProgress(mission, missie));
+  $effect(() => { const i = progress?.seg ?? -1; mission; w3d?.setMissionSegment(i); });
+  const marks = $derived(settings.legend ? legend(mission, !!progress) : []);
+  const dockTop = $derived(Math.max(118, topH + 26));
+  const mapInset = $derived({ left: tab && !drawerMax ? 486 : 110, right: 30, top: 80, bottom: 170 });
+  const title = $derived(!mission ? scene?.label : mission.goto ? `naar ${mission.goto.name}`
+    : mission.farm ? `${mission.fields.length} ${mission.fields.length === 1 ? 'veld' : 'velden'}`
+    : scene?.fields.find((f) => f.id === mission.field_id)?.name);
+  const kindName = $derived(!mission ? 'Wereld' : mission.goto ? 'Rit' : mission.farm ? 'Boerderijmissie'
+    : mission.kind === 'veldmissie' ? 'Veldmissie' : 'AB-missie');
 </script>
 
 <svelte:head><title>OpenAgbot FieldSim{scene ? ` - ${scene.label}` : ''}</title></svelte:head>
@@ -409,26 +435,26 @@
     <FieldMap2D bind:this={mapRef} bind:follow={mapFollow} {scene} robot={r} {others}
       center={live?.pose?.in_world ? live.pose : null} {mission} trail={trailXY} doneSwaths={done}
       current={ab?.ab_active ? ab.current_swath : null} selected={selectedField} path={plannedPath} points={points2d}
-      starts={startPoints} activeStart={mission?.start_point?.id ?? null}
+      starts={startPoints} activeStart={mission?.start_point?.id ?? null} {progress} {queue} inset={mapInset}
       layers={settings} onPick={pick} onSelect={(id) => { if (!placingStart) selectedField = id; }}
       onInfo={(i) => (mapInfo = i)} />
   {/if}
   {#if settings.hud}
     <!-- Linksboven: waar ben ik en hoe gaat het met de robot -->
-    <div class="panel tl">
-      <div class="eyebrow">{live ? 'Live · echte robot' : mission ? (mission.kind === 'veldmissie' ? 'Veldmissie' : 'AB-missie') : 'Wereld'}</div>
+    <div class="panel tl" bind:clientHeight={topH}>
+      <div class="eyebrow">{live ? 'Live · echte robot' : kindName}</div>
       <div class="title">{title ?? 'OpenAgbot FieldSim'}</div>
       {#if live}
         <div class="chips livebar">
           <span class="chip live" style="--c:{live.color}"><i></i>Live · {live.name}</span>
-          <span class="chip {liveTone}"><i></i>{liveStatus}</span>
+          <span class="chip {liveTone} main" title={liveStatus}><i></i><em>{liveStatus}</em></span>
           {#if live.online}<span class="chip plain">{live.telemetry.fix_label || 'geen fix'}{#if !live.pose?.in_world} · buiten deze wereld{/if}</span>{/if}
           <button class="danger" disabled={!live.online}
             onclick={() => post(`/api/fleet/${live.id}/stop`).catch((e) => toast('fout', `Stop: ${e.message || e}`))}>Stop</button>
         </div>
       {:else}
       <div class="chips">
-        <span class="chip {statusTone}"><i></i>{status}</span>
+        <span class="chip {statusTone} main" title={status}><i></i><em>{status}</em></span>
         <span class="chip {gnssTone}"><i></i>{st?.gnss?.connected
           ? `${fixLabel[st.gnss.quality] ?? '-'} · ${((st.gnss.error_m ?? 0) * 100).toFixed(1)} cm` : 'GNSS niet verbonden'}</span>
         <span class="chip plain">{surfaceLabel[r?.surface] ?? r?.surface ?? '-'}{#if r?.pitch !== undefined}
@@ -438,7 +464,7 @@
     </div>
 
     <!-- Dok met de panelen -->
-    <div class="dock panel">
+    <div class="dock panel" style="top:{dockTop}px">
       {#each tabs as [k, label, icon]}
         <button class:active={tab === k} onclick={() => (tab = tab === k ? '' : k)} title={label}>
           <Icon name={icon} /><span>{label}</span>
@@ -452,7 +478,7 @@
     </div>
 
     {#if tab}
-      <div class="panel drawer" class:max={drawerMax}>
+      <div class="panel drawer" class:max={drawerMax} style="--top:{dockTop}px">
         <div class="drawer-head">
           <span>{tabs.find((t) => t[0] === tab)?.[1]}</span>
           <span class="grow"></span>
@@ -466,6 +492,7 @@
               onOpenUi={(x) => (robotUi = { name: x.name, url: x.url })} />
           {:else if tab === 'missie'}
             <MissionPanel {scene} wide={drawerMax} bind:selected={selectedField} {startPoints} bind:placingStart onStartPoints={setStarts}
+              onQueue={(q) => (queue = q)}
               onPlan={(p) => { mission = p; w3d.setMission(p); planVersion = null; if (p?.kind === 'veldmissie') { order = []; w3d.setPlannedPath(null); plannedPath = null; } }}
               onStarted={() => { w3d.clearTrail(); trailXY = []; setCam('volg'); }}
               onFocus={(f) => { w3d.focus(f.center[0], f.center[1], Math.sqrt(f.area_ha * 1e4) * 1.4); mapRef?.fitField(f.id); }} />
@@ -548,17 +575,20 @@
       </div>
     {/if}
 
-    <DriveHud robot={hudRobot} battery={hudBattery}
+    <DriveHud robot={hudRobot} beside={!!tab && !drawerMax} battery={hudBattery}
       target={!live && (ab?.ab_active || ab?.navigator_active) ? ab?.target_speed_kmh : null} />
 
     <!-- Rechtsonder: minikaart en missie -->
     <div class="panel br">
+      {#if missie?.actief}<MissionProgress {missie} onStop={() => post('/api/agbot/stop').catch((e) => toast('fout', `Stop: ${e.message || e}`))} />{/if}
       {#if map2d}
         <!-- Plattegrond: de minikaart is dan dubbel; hier staan de bediening, de schaal en de muispositie -->
         <div class="mapbar">
           <button onclick={() => mapRef?.fitAll()} title="Hele wereld in beeld">Alles</button>
           <button disabled={!selectedField} onclick={() => mapRef?.fitField(selectedField)} title="Gekozen veld in beeld">Veld</button>
-          <button class:active={mapFollow} onclick={() => (mapFollow = !mapFollow)} title="Robot in het midden houden">Volg robot</button>
+          <button class="sq" onclick={() => mapRef?.zoom(1 / 1.4)} title="Uitzoomen (-)" aria-label="Uitzoomen"><Icon name="minus" size={15} /></button>
+          <button class="sq" onclick={() => mapRef?.zoom(1.4)} title="Inzoomen (+)" aria-label="Inzoomen"><Icon name="plus" size={15} /></button>
+          <button class:active={mapFollow} onclick={() => (mapFollow = !mapFollow)} title="Robot in het midden houden">Volg</button>
         </div>
         <div class="mapinfo num">
           {#if mapInfo}<span class="scale"><i style="width:{mapInfo.barPx}px"></i>{mapInfo.barM} m</span>{/if}
@@ -566,8 +596,10 @@
           {#if mapInfo?.field}<span><b>{mapInfo.field.name}</b> · {mapInfo.field.area_ha.toFixed(2)} ha</span>{/if}
         </div>
       {:else}
-        <MiniMap {scene} robot={r} {others} {mission} trail={trailXY} doneSwaths={done} current={ab?.ab_active ? ab.current_swath : null}
-          starts={startPoints} />
+        <button class="mini" onclick={() => (map2d = true)} title="Grote kaart openen (M)">
+          <MiniMap {scene} robot={r} {others} {mission} trail={trailXY} doneSwaths={done} current={ab?.ab_active ? ab.current_swath : null}
+            starts={startPoints} {progress} />
+        </button>
       {/if}
       <div class="meta num">
         {#if ab?.ab_active}<span>baan <b>{ab.ab_baan_nr}</b> / {ab.ab_totaal_banen}</span>{/if}
@@ -585,6 +617,8 @@
         {/each}
         {#if order.length > 14}<span class="muted">… {order.length}</span>{/if}
       </div>
+    {:else if marks.length}
+      <div class="panel bl"><Legend items={marks} onClose={() => set('legend', false)} /></div>
     {:else if !tab}
       <div class="panel bl hint">
         <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> {live ? 'sim-robot rijden' : 'rijden'}</span>
@@ -625,11 +659,13 @@
   .vignette { position: absolute; inset: 0; pointer-events: none;
     background: radial-gradient(ellipse at 50% 45%, transparent 55%, rgba(4, 8, 10, 0.34) 100%); }
 
-  .tl { top: var(--margin); left: var(--margin); min-width: 330px; max-width: 620px; padding: 10px 14px 11px;
+  .tl { top: var(--margin); left: var(--margin); min-width: 330px; max-width: min(620px, calc(50% - 130px)); padding: 10px 14px 11px;
     border-left: 3px solid var(--accent); }
   .eyebrow { font-family: var(--display); font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--accent); }
   .title { line-height: 1.1; margin: 1px 0 8px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip.main { max-width: 100%; min-width: 0; }
+  .chip.main em { font-style: normal; overflow: hidden; text-overflow: ellipsis; }
   .chip { display: inline-flex; align-items: center; gap: 7px; padding: 2px 9px 3px; border-radius: 11px; font-size: 12.5px;
     background: rgba(255, 255, 255, 0.07); white-space: nowrap; }
   .chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
@@ -644,7 +680,7 @@
   .livebar button { min-height: 24px; padding: 1px 10px; }
   @keyframes pulse { 50% { opacity: 0.35; } }
 
-  .dock { top: 118px; left: var(--margin); padding: 6px; display: flex; flex-direction: column; gap: 3px; width: 74px; }
+  .dock { left: var(--margin); padding: 6px; display: flex; flex-direction: column; gap: 3px; width: 74px; }
   .dock button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 2px 4px; min-height: 0;
     background: transparent; border-color: transparent; color: var(--muted); }
   .dock button span { font-family: var(--display); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; }
@@ -653,15 +689,17 @@
     box-shadow: inset 3px 0 0 var(--accent); }
   .dock .sep { height: 1px; background: var(--line); margin: 3px 6px; }
 
-  .drawer { top: 118px; left: calc(var(--margin) + 82px); width: 372px; max-height: calc(100% - 118px - 150px); padding: 0;
+  .drawer { top: var(--top); left: calc(var(--margin) + 82px); width: 372px; max-height: calc(100% - var(--top) - 100px); padding: 0;
     display: flex; flex-direction: column; animation: rise 0.18s; }
-  .drawer.max { width: min(1120px, calc(100% - var(--margin) * 2 - 82px)); max-height: calc(100% - 118px - var(--margin));
+  @media (max-width: 1240px) { .drawer:not(.max) { max-height: calc(100% - var(--top) - 176px); } }
+  .drawer.max { width: min(1120px, calc(100% - var(--margin) * 2 - 82px)); max-height: calc(100% - var(--top) - var(--margin));
     z-index: 15; background: var(--panel-solid); }
   .drawer-head .grow { flex: 1; }
   .drawer-head { display: flex; align-items: center; gap: 2px; justify-content: space-between; padding: 8px 8px 8px 14px;
     border-bottom: 1px solid var(--line); font-family: var(--display); font-size: 18px; font-weight: 600;
     letter-spacing: 0.08em; text-transform: uppercase; }
-  .drawer-body { padding: 12px 14px 14px; overflow: auto; }
+  .drawer-body { padding: 12px 14px 0; overflow: auto; scrollbar-gutter: stable; }
+  .drawer-body::after { content: ''; display: block; height: 14px; }
   .ghost { background: transparent; border-color: transparent; padding: 4px 6px; min-height: 28px; display: inline-flex;
     align-items: center; }
 
@@ -697,14 +735,17 @@
   .meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; margin: 7px 2px 0; max-width: 300px; }
   .meta b { color: var(--amber); font-weight: 600; }
   .mapbar { display: flex; gap: 5px; width: 300px; }
-  .mapbar button { flex: 1; }
+  .mapbar button { flex: 1; padding: 4px 6px; }
+  .mapbar .sq { flex: 0 0 32px; display: grid; place-items: center; padding: 0; }
+  .mini { display: block; padding: 0; border: 0; background: none; }
+  .mini:active { transform: none; }
   .mapinfo { display: flex; flex-direction: column; gap: 3px; min-height: 58px; margin: 9px 2px 0; font-size: 12px;
     color: var(--muted); }
   .mapinfo b { color: var(--ink); font-weight: 600; }
   .mapinfo .scale { display: flex; align-items: center; gap: 7px; color: var(--ink); }
   .mapinfo .scale i { height: 5px; max-width: 220px; border: 1px solid var(--ink); border-top: 0; }
 
-  .bl { left: var(--margin); bottom: var(--margin); display: flex; gap: 10px; align-items: baseline; padding: 8px 14px; }
+  .bl { left: var(--margin); bottom: var(--margin); max-width: calc(50% - 200px - var(--margin) * 2); display: flex; gap: 10px; align-items: baseline; padding: 8px 14px; }
   .bl .lab { font-family: var(--display); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
   .pass { color: var(--faint); font-family: var(--display); font-size: 17px; }
   .pass.done { color: var(--green); }

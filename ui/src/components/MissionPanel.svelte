@@ -6,7 +6,7 @@
   import Icon from './Icon.svelte';
 
   let { scene, selected = $bindable(null), onPlan, onStarted, onFocus, startPoints = [],
-    placingStart = $bindable(false), onStartPoints = null, wide = false } = $props();
+    placingStart = $bindable(false), onStartPoints = null, onQueue = null, wide = false } = $props();
 
   const LS = 'fieldsim.mission.v2';
   const stored = (() => { try { return JSON.parse(localStorage.getItem(LS) ?? '{}'); } catch { return {}; } })();
@@ -24,6 +24,8 @@
   let s = $state({ ...DEFAULTS, ...(stored.settings ?? {}) });
   if (stored.settings?.wholeField && !stored.settings?.goal) s.goal = 'heel';     // oude instelling (vinkje)
   delete s.wholeField;
+  let open = $state({ rit: false, opgeslagen: false, robot: false, ...(stored.open ?? {}) });     // uitklapbare delen
+  let filter = $state('');                                     // zoeken in de velden
   let date = $state(today());                                  // nesten: altijd de dag van rijden, niet opslaan
   let kind = $state('veld');                                   // veld | ab (alleen geavanceerd)
   let driveMode = $state('missie');                            // missievolger | waypoints (oud)
@@ -36,8 +38,9 @@
   let gotoTarget = $state('');                                 // losse rit: veld:<id> | startplek
   let gotoFrom = $state('robot');                              // waar de rit begint: robot | startplek | vloot:<id>
   let ritMsg = $state.raw(null);                               // melding bij "Rijd naar": { text, bad }
-  function sayRit(t, bad = false) { say(t, bad); ritMsg = t ? { text: t, bad } : null; }
+  function sayRit(t, bad = false) { say(''); ritMsg = t ? { text: t, bad } : null; }
 
+  let resultEl = $state(null);
   let busy = $state(false);
   let msg = $state('');
   let msgBad = $state(false);
@@ -58,6 +61,8 @@
   const byId = $derived(Object.fromEntries(fields.map((f) => [f.id, f])));
   // Velden die niet (meer) in deze wereld bestaan vallen uit de rij
   $effect(() => { if (scene && queue.some((id) => !byId[id])) queue = queue.filter((id) => byId[id]); });
+  $effect(() => { onQueue?.($state.snapshot(queue)); });
+  const shown = $derived(fields.filter((f) => f.name.toLowerCase().includes(filter.trim().toLowerCase())));
   const effKind = $derived(advanced ? kind : 'veld');
   const single = $derived(queue.length === 1 || effKind === 'ab');
   const target = $derived(effKind === 'ab' ? 'ab' : queue.length > 1 ? 'boerderij' : 'veld');
@@ -68,7 +73,7 @@
 
   // Onthouden in de browser: stand, instellingen en de huidige rij
   $effect(() => {
-    const data = { advanced, settings: $state.snapshot(s), queue: $state.snapshot(queue), optimize };
+    const data = { advanced, settings: $state.snapshot(s), queue: $state.snapshot(queue), optimize, open: $state.snapshot(open) };
     try { localStorage.setItem(LS, JSON.stringify(data)); } catch { /* privé-venster */ }
   });
 
@@ -344,6 +349,8 @@
     perceel: 'buurperceel', open: 'open', dijk: 'dijk', verboden: 'verboden gebied', nest: 'nest', gat: 'gat', marker: 'marker' };
   const lanes = $derived((plan?.graph?.passages ?? []).filter((p) => p.kind === 'rijpad'));
   const stats = $derived(plan?.stats);
+  const missedM2 = $derived(planKind === 'veld' ? stats?.missed_m2 : planKind === 'boerderij'
+    ? plan?.fields.reduce((a, x) => a + (x.missed_m2 ?? 0), 0) : null);
   const safetyOk = $derived(plan?.safety?.ok !== false);
 </script>
 
@@ -366,8 +373,8 @@
   <div class="col">
     <!-- Losse rit: van de schuur naar een veld, tussen missies, of terug -->
     {#if effKind !== 'ab'}
-      <section>
-        <div class="head"><span class="h">Rijd naar</span><span class="muted small">zonder werk, over rijpaden en doorgangen</span></div>
+      <details class="fold" bind:open={open.rit}>
+        <summary><span class="h">Rijd naar</span><span class="muted small">een veld of de schuur, zonder werk</span></summary>
         <div class="row">
           <select class="grow" bind:value={gotoTarget} title="Waar de robot heen moet">
             <option value="">kies een veld...</option>
@@ -392,7 +399,7 @@
         {#if ritMsg}<div class="msg small" class:badc={ritMsg.bad}>{ritMsg.text}</div>{/if}
         <div class="tiny muted">Volgt de rijpaden strikt; buiten de zone (smaller op een dam of hek) stopt hij. Een veld
           dwars over alleen als er geen betere weg is.</div>
-      </section>
+      </details>
     {/if}
 
     <!-- Wachtrij -->
@@ -433,52 +440,21 @@
           veld = veldmissie, meer velden = boerderijmissie via de doorgangen.</div>
       {/if}
 
+      {#if fields.length > 12}
+        <input type="text" class="find" bind:value={filter} placeholder="zoek in {fields.length} velden" aria-label="Zoek een veld" />
+      {/if}
       <div class="fieldlist" class:cols={wide}>
-        {#each fields as f}
+        {#each shown as f (f.id)}
           {@const n = queue.indexOf(f.id)}
           <button class="fieldbtn" class:in={n >= 0} onclick={() => toggle(f)} title={n >= 0 ? 'Uit de wachtrij' : 'In de wachtrij'}>
             <span class="badge num">{#if n >= 0}{n + 1}{:else}<Icon name="plus" size={13} />{/if}</span>
             <span class="fn">{f.name}</span><span class="muted">{f.area_ha} ha</span>
           </button>
-        {/each}
+        {:else}<span class="muted small">geen veld met deze naam</span>{/each}
       </div>
-      {#if queue.length < fields.length && fields.length > 1}
-        <button class="ghost small addall" onclick={() => fields.forEach((f) => add(f.id))}>Alle velden toevoegen</button>
-      {/if}
-    </section>
-
-    <!-- Opgeslagen wachtrijen -->
-    <section>
-      <div class="head">
-        <span class="h">Opgeslagen</span>
-        <span class="grow"></span>
-        <button class="ghost small" disabled={!queue.length} onclick={() => { showSave = !showSave; if (!saveName) saveName = queue.map((id) => byId[id]?.name).join(' + ').slice(0, 40); }}>
-          <Icon name="save" size={14} />Wachtrij opslaan</button>
-      </div>
-      {#if showSave}
-        <div class="row">
-          <input class="grow" type="text" bind:value={saveName} placeholder="naam, bv. 'Bemesten voorjaar'"
-            onkeydown={(e) => e.key === 'Enter' && saveQueue()} />
-          <button class="primary" disabled={!saveName.trim()} onclick={saveQueue}>Opslaan</button>
-        </div>
-        <div class="tiny muted">Bewaart de velden, de volgorde en alle instellingen bij deze wereld. Zelfde naam = bijwerken.</div>
-      {/if}
-      {#if saved.length}
-        <div class="saved">
-          {#each saved as q (q.id)}
-            <div class="sq" class:on={q.id === loadedId}>
-              <button class="load" onclick={() => loadQueue(q)} title="Laden: {q.field_names.join(' → ')}">
-                <b>{q.name}</b>
-                <span class="muted tiny">{q.fields.length} {q.fields.length === 1 ? 'veld' : 'velden'}
-                  · {q.last_used ? `gereden ${q.last_used.slice(0, 10)}` : `opgeslagen ${q.saved_at.slice(0, 10)}`}
-                  {#if q.missing.length}<span class="warnc"> · {q.missing.length} ontbreekt</span>{/if}</span>
-              </button>
-              <button class="ghost del" onclick={() => removeQueue(q)} title="Weggooien"><Icon name="close" size={14} /></button>
-            </div>
-          {/each}
-        </div>
-      {:else}
-        <div class="tiny muted">Nog niets opgeslagen voor deze wereld.</div>
+      {#if shown.length > 1 && shown.some((f) => !queue.includes(f.id))}
+        <button class="ghost small addall" onclick={() => shown.forEach((f) => add(f.id))}>
+          {shown.length < fields.length ? `Deze ${shown.length} velden toevoegen` : 'Alle velden toevoegen'}</button>
       {/if}
     </section>
 
@@ -616,17 +592,44 @@
         </label>
       {/if}
     </section>
+
+    <!-- Opgeslagen wachtrijen -->
+    <details class="fold" bind:open={open.opgeslagen}>
+      <summary><span class="h">Opgeslagen wachtrijen</span><span class="muted small">{saved.length || 'geen'}</span></summary>
+      <div class="head">
+        <button class="ghost small" disabled={!queue.length} onclick={() => { showSave = !showSave; if (!saveName) saveName = queue.map((id) => byId[id]?.name).join(' + ').slice(0, 40); }}>
+          <Icon name="save" size={14} />Wachtrij opslaan</button>
+      </div>
+      {#if showSave}
+        <div class="row">
+          <input class="grow" type="text" bind:value={saveName} placeholder="naam, bv. 'Bemesten voorjaar'"
+            onkeydown={(e) => e.key === 'Enter' && saveQueue()} />
+          <button class="primary" disabled={!saveName.trim()} onclick={saveQueue}>Opslaan</button>
+        </div>
+        <div class="tiny muted">Bewaart de velden, de volgorde en alle instellingen bij deze wereld. Zelfde naam = bijwerken.</div>
+      {/if}
+      {#if saved.length}
+        <div class="saved">
+          {#each saved as q (q.id)}
+            <div class="sq" class:on={q.id === loadedId}>
+              <button class="load" onclick={() => loadQueue(q)} title="Laden: {q.field_names.join(' → ')}">
+                <b>{q.name}</b>
+                <span class="muted tiny">{q.fields.length} {q.fields.length === 1 ? 'veld' : 'velden'}
+                  · {q.last_used ? `gereden ${q.last_used.slice(0, 10)}` : `opgeslagen ${q.saved_at.slice(0, 10)}`}
+                  {#if q.missing.length}<span class="warnc"> · {q.missing.length} ontbreekt</span>{/if}</span>
+              </button>
+              <button class="ghost del" onclick={() => removeQueue(q)} title="Weggooien"><Icon name="close" size={14} /></button>
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <div class="tiny muted">Nog niets opgeslagen voor deze wereld.</div>
+      {/if}
+    </details>
+
   </div>
 
   <div class="col">
-    <!-- Eén actiebalk -->
-    <section class="actions">
-      <button onclick={doPlan} disabled={!queue.length || busy} title="Route uitrekenen en op de kaart tekenen">Plan</button>
-      <button class="primary grow" onclick={() => drive(false)} disabled={!queue.length || busy}>
-        <Icon name="play" size={15} />{target === 'boerderij' ? `Rijd ${queue.length} velden` : 'Rijden in de sim'}</button>
-      <button class="danger" onclick={stop} title="Sim-robot stoppen"><Icon name="stop" size={15} />Stop</button>
-    </section>
-    {#if msg}<div class="msg small" class:badc={msgBad}>{msg}</div>{/if}
     {#if target === 'veld' && queue.length === 1}
       <section>
         <div class="head">
@@ -662,11 +665,9 @@
         {/if}
       </section>
     {/if}
-    {#if stale}<div class="tiny warnc">Instellingen of wachtrij veranderd: rijden plant eerst opnieuw.</div>{/if}
-
     {#if plan && planKind !== 'ab'}
       <section>
-        <div class="head"><span class="h">Resultaat</span></div>
+        <div class="head" bind:this={resultEl}><span class="h">Resultaat</span></div>
         {#if planKind === 'rit'}<div class="small">Rit naar <b>{plan.goto.name}</b></div>{/if}
         <div class="kpis num">
           <div><b>{fmtMin(stats.time_min)}</b><span>{(stats.length_m / 1000).toFixed(planKind === 'rit' ? 2 : 1)} km</span></div>
@@ -690,7 +691,7 @@
         {#if planKind === 'boerderij'}
           <div class="sub">Volgorde {optimize ? '(gekozen door de planner)' : ''}</div>
           <ol class="order small">
-            {#each plan.fields as f}<li>{f.name} <span class="muted">{f.rounds} rondjes · {fmtMin(f.time_min)} · {f.coverage_allowed_pct}%</span></li>{/each}
+            {#each plan.fields as f}<li>{f.name} <span class="muted">{f.rounds} rondjes · {fmtMin(f.time_min)} · {Math.round(f.missed_m2 ?? 0)} m² blijft liggen</span></li>{/each}
           </ol>
           {#if plan.unreachable.length}
             {#each plan.unreachable as u}<div class="small badc">Niet in de missie: {u.name}: {u.reason}</div>{/each}
@@ -738,8 +739,8 @@
         {/if}
       </section>
 
-      <section>
-        <div class="head"><span class="h">Naar de echte robot</span></div>
+      <details class="fold" bind:open={open.robot}>
+        <summary><span class="h">Naar de echte robot</span><span class="muted small">kaart en missie sturen</span></summary>
         <div class="row">
           <input class="grow" type="text" bind:value={robotUrl} title="Adres van de robot" />
           <button onclick={push} disabled={busy || !safetyOk} title="Zet kaart en missie op de robot; start niets">Stuur</button>
@@ -755,7 +756,7 @@
         {:else}
           <div class="tiny muted">Zet missie en veiligheidskaart op de robot; starten doe je daar.</div>
         {/if}
-      </section>
+      </details>
     {:else if !plan && wide}
       <div class="placeholder small muted">Zet velden in de wachtrij en druk op <b>Plan</b>: de route verschijnt op de kaart
         en het resultaat hier.</div>
@@ -763,11 +764,31 @@
   </div>
 </div>
 
+<!-- Eén actiebalk, altijd in beeld: melding, de kern van het plan en de knoppen -->
+<div class="actions">
+  {#if msg}<div class="msg small" class:badc={msgBad} role="status">{msg}</div>{/if}
+  {#if stale}<div class="tiny warnc">Instellingen of wachtrij veranderd: rijden plant eerst opnieuw.</div>
+  {:else if plan && stats && planKind !== 'ab'}
+    <button class="brief num" onclick={() => resultEl?.scrollIntoView({ behavior: 'smooth', block: 'start' })} title="Naar het resultaat">
+      <b>{fmtMin(stats.time_min)}</b><span>{(stats.length_m / 1000).toFixed(1)} km</span>
+      {#if missedM2 != null}<span class="miss">{Math.round(missedM2)} m² blijft liggen</span>{/if}
+      <span class={safetyOk ? 'okc' : 'badc'}>{safetyOk ? 'veilig' : 'niet veilig'}</span>
+    </button>
+  {/if}
+  <div class="row">
+    <button onclick={doPlan} disabled={!queue.length || busy} title="Route uitrekenen en op de kaart tekenen">Plan</button>
+    <button class="primary grow" onclick={() => drive(false)} disabled={!queue.length || busy}>
+      <Icon name="play" size={15} />{target === 'boerderij' ? `Rijd ${queue.length} velden` : 'Rijden in de sim'}</button>
+    <button class="danger" onclick={stop} title="Sim-robot stoppen"><Icon name="stop" size={15} />Stop</button>
+  </div>
+</div>
+
 <style>
+  .fold .msg { margin: 6px 0; }
   .gogrid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin: 6px 0; }
   .gogrid select { min-width: 0; width: 100%; }
-  .top { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
-  .slider { position: relative; display: grid; grid-template-columns: 1fr 1fr; flex: 1; max-width: 300px; padding: 3px;
+  .top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .slider { position: relative; display: grid; grid-template-columns: 1fr 1fr; flex: 1 0 260px; max-width: 300px; padding: 3px;
     border-radius: 18px; background: var(--well); border: 1px solid var(--line); }
   .slider .knob { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); border-radius: 15px;
     background: var(--accent); transition: transform 0.18s ease; }
@@ -777,7 +798,7 @@
   .slider button.on { color: var(--accent-ink); font-weight: 700; }
   .slider button:hover { background: transparent; color: var(--ink); }
   .slider button.on:hover { color: var(--accent-ink); }
-  .kind { flex: 1; min-width: 0; font-size: 12.5px; }
+  .kind { flex: 1 1 200px; min-width: 0; font-size: 12.5px; }
 
   .layout { display: flex; flex-direction: column; gap: 0; }
   .layout.wide { display: grid; grid-template-columns: minmax(340px, 1.1fr) minmax(300px, 1fr); gap: 22px; align-items: start; }
@@ -838,10 +859,26 @@
   .sub { font-weight: 600; font-size: 12px; margin: 12px 0 4px; }
   .sub .muted { font-weight: 400; }
 
-  .actions { display: flex; gap: 6px; position: sticky; top: -12px; z-index: 2; padding: 8px 0; margin: 0 0 4px;
-    background: var(--panel-solid); }
-  .actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px; }
-  .msg { margin: 0 0 6px; }
+  .actions { position: sticky; bottom: 0; z-index: 2; margin: 0 -14px -14px; padding: 9px 14px 12px; display: flex; flex-direction: column;
+    gap: 7px; background: var(--panel-solid); border-top: 1px solid var(--line-strong); }
+  .row button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .actions .row button { min-height: 34px; }
+  .brief { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 0; min-height: 0; border: 0; background: none;
+    font-size: 12.5px; color: var(--muted); text-align: left; }
+  .brief:hover { background: none; color: var(--ink); }
+  .brief b { font-family: var(--display); font-size: 18px; font-weight: 600; color: var(--ink); }
+  .brief .miss { color: #ffe14a; }
+
+  .fold { margin-bottom: 12px; border-top: 1px solid var(--line); padding-top: 9px; }
+  .fold summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; border-radius: 4px; }
+  .fold summary::-webkit-details-marker { display: none; }
+  .fold summary::after { content: ''; width: 7px; height: 7px; margin: 0 4px 0 auto; border-right: 1.8px solid var(--muted);
+    border-bottom: 1.8px solid var(--muted); transform: rotate(45deg); align-self: center; transition: transform 0.15s; }
+  .fold[open] summary::after { transform: rotate(225deg); }
+  .fold summary:hover::after { border-color: var(--ink); }
+  .fold summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .fold[open] summary { margin-bottom: 8px; }
+  .find { margin-top: 8px; }
 
   .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   .kpis div { display: flex; flex-direction: column; padding: 6px 8px; border-radius: 6px; background: var(--well); }

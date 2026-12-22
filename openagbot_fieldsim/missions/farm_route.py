@@ -1078,8 +1078,8 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
 
     def run(route: list[str], strict_order: bool = False) -> dict:
         """De hele missie: de velden in de volgorde van `route` (leeg = steeds het dichtstbijzijnde)."""
-        out = {"segments": [], "fields": [], "allowed": [], "used": [], "unreachable": list(skipped), "warnings": [],
-               "ends": {}}
+        out = {"segments": [], "fields": [], "allowed": [], "missed": [], "used": [], "unreachable": list(skipped),
+               "warnings": [], "ends": {}}
 
         def add_transit(hops, label, goal_pose=None, field_meta=None):
             segs = graph.segments(hops, label, s.transport_speed_kmh, field_meta)
@@ -1129,10 +1129,11 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
                                 for sg in plan["segments"]]
             out["allowed"].append(plan.get("full") or plan["allowed"])
             st = plan["stats"]
+            out["missed"].append(st["missed_geom"])
             out["fields"].append({"id": fid, "name": fld.name, "rounds": plan["rounds"],
                                   "swath_heading_deg": plan["swath_heading_deg"], "worked_m2": st["worked_m2"],
-                                  "allowed_m2": st["allowed_m2"], "coverage_allowed_pct": st["coverage_allowed_pct"],
-                                  "time_min": st["time_min"], "warnings": plan["warnings"]})
+                                  "allowed_m2": st["allowed_m2"], "missed_m2": st["missed_m2"],
+                                  "coverage_allowed_pct": st["coverage_allowed_pct"], "time_min": st["time_min"], "warnings": plan["warnings"]})
             out["warnings"] += [f"{fld.name}: {w}" for w in plan["warnings"]]
             last = plan["segments"][-1].pts[-1]
             at = out["ends"][fid] = (ri, graph.regions[ri].snap((last[0], last[1])))
@@ -1177,7 +1178,8 @@ def plan_farm(world, field_ids: list[str] | None = None, settings: PlanSettings 
     return {
         "kind": "boerderij", "field_id": None, "settings": asdict(s), "turn_radius_m": round(R, 3),
         "half_width_m": half, "order": [f["id"] for f in fields_out], "fields": fields_out, "segments": segments,
-        "allowed": allowed, "graph": graph, "passages_used": used_passages, "unreachable": unreachable,
+        "allowed": allowed, "missed": best["missed"], "graph": graph, "passages_used": used_passages,
+        "unreachable": unreachable,
         "safety": {"ok": not violations, "violations": violations, "half_width_m": round(half, 3)},
         "stats": stats, "warnings": warnings, "plan_time_s": round(time.time() - t0, 2),
     }
@@ -1280,11 +1282,14 @@ def farm_view(plan: dict) -> dict:
     polys = []
     for a in plan["allowed"]:
         polys += _poly_json(a)
+    missed = []
+    for m in plan.get("missed", ()):
+        missed += _poly_json(m.simplify(0.1) if not m.is_empty else m)
     g: FarmGraph = plan["graph"]
     return {
         "kind": "veldmissie", "farm": True, "field_id": None, "settings": plan["settings"],
         "turn_radius_m": plan["turn_radius_m"], "order": plan["order"], "fields": plan["fields"],
-        "allowed": polys, "no_work": [], "core": [], "missed": [], "edges": [], "edge_summary": [],
+        "allowed": polys, "no_work": [], "core": [], "missed": missed, "edges": [], "edge_summary": [],
         "rounds": None, "cells": [], "swath_heading_deg": None,
         "segments": [{"type": sg.type, "label": sg.label, "implement": sg.implement, "speed_kmh": sg.speed_kmh,
                       "ok": sg.ok, "meta": sg.meta, "pts": [[_r(p[0], 2), _r(p[1], 2)] for p in sg.pts]}

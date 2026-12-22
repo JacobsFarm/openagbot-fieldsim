@@ -12,6 +12,7 @@ export const DEFAULTS = {
   nogo: false,            // rand van sloten en water markeren (daar loopt de robot vast)
   aerial: false,          // luchtfoto (PDOK) over het terrein
   farm: true,             // doorgangen, verboden gebieden, rijzones, nesten, markers, dijken
+  legend: true,           // legenda van de missie linksonder
   hud: true,
 };
 

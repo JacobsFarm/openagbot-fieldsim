@@ -2,7 +2,8 @@
   // Besturing: toetsen en muis in één overzicht (hoofdmenu en pauzemenu).
   const drive = [[['W', '↑'], 'vooruit (3,5 km/u)'], [['S', '↓'], 'achteruit'], [['A', '←'], 'stuur links'],
     [['D', '→'], 'stuur rechts'], [['Spatie'], 'stop: missie en rijden']];
-  const view = [[['C'], 'volgende camerastand'], [['P'], 'pauze'], [['H'], 'HUD verbergen (schermafbeelding)'],
+  const view = [[['C'], 'volgende camerastand'], [['M'], 'plattegrond'], [['+', '-'], 'plattegrond zoomen'],
+    [['L'], 'legenda van de missie'], [['P'], 'pauze'], [['H'], 'HUD verbergen (schermafbeelding)'],
     [['Esc'], 'menu']];
   const mouse = [['Slepen', 'camera draaien (vrije camera)'], ['Rechts slepen', 'camera verschuiven'],
     ['Scrollen', 'in- en uitzoomen'], ['Dubbelklik op een veld', 'missie voor dat veld'],

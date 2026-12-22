@@ -36,6 +36,7 @@
     up: 'M6 15l6-6 6 6',
     down: 'M6 9l6 6 6-6',
     plus: 'M12 5v14M5 12h14',
+    minus: 'M5 12h14',
     save: 'M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6',
   };
 </script>

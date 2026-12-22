@@ -75,13 +75,13 @@ numbers of the selected world.
 ![Main menu with world selection](docs/images/menu.jpg)
 
 **Planning a field mission.** Pick a field, work width, number of headland rounds and swath direction, and press
-*Plan*. The map view (`M`) shows the rounds and swaths; the panel shows coverage, time, efficiency, what lies along
-each edge and the safety check. Then *Rijden in de sim* (drive in the sim) or *Stuur* (send to the real robot).
+*Plan*. The map view (`M`) shows where the mission begins and ends, the driving direction and what stays unworked
+(yellow hatching); the panel shows coverage, time, efficiency, what lies along each edge and the safety check. Then *Rijden in de sim* (drive in the sim) or *Stuur* (send to the real robot).
 
 ![Field mission in the map view](docs/images/veldmissie.png)
 
-**Driving.** The real OpenAgbot drives the mission: progress and cross-track deviation at the top, steering angle,
-speed, heading and battery at the bottom, mini map at the bottom right. Cameras: follow, free, top-down or map.
+**Driving.** The real OpenAgbot drives the mission: steering angle, speed, heading and battery at the bottom;
+progress, time left, cross-track deviation, a stop button and the mini map at the bottom right. Cameras: follow, free, top-down or map.
 
 ![The robot driving a field mission](docs/images/rijden.jpg)
 
@@ -162,6 +162,9 @@ Ride logs of simulated runs go to `runtime/agbot/data/logs/` (same CSV format as
   pure pursuit of the real software), download `waypoints.json` or *Stuur* to the real robot (only replaces the
   waypoints there, starts nothing). Points are saved in `worlds/<name>/missions/punten.json`.
 - **World**: open worlds, add a real location and build it, toggle layers.
+- **Marks**: the 3D view, the map and the mini map use the same colours for rounds, swaths, turns, reversing, transport
+  and crossings; the legend (`L`) lists what is in the current mission. While the robot drives, finished work is a green
+  strip and the current stretch is bright. All colours live in `ui/src/lib/marks.js`. On the map, `+` and `-` zoom.
 - **Aerial photo**: under *Weergave*, *Luchtfoto (PDOK)* drapes the aerial photo over the 3D terrain (tiles of 2048
   pixels, cached in `worlds/<name>/cache/luchtfoto`). Only the world's bounding box is sent to PDOK.
 

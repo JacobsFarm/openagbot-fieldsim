@@ -3,9 +3,10 @@ import * as THREE from 'three';
 import { bendPieces } from '../lanebends.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { color, fovDeg } from '../../theme.js';
+import { arrowsAlong, MARK, missedPieces, missionEnds, rgb01, segCss } from '../marks.js';
 import { building, fences, trees } from './buildings.js';
 import { FleetLayer } from './fleet.js';
-import { groundMat, ORDER, setEdges, solid, viewHeight, waterMat } from './materials.js';
+import { biasPatch, groundMat, ORDER, setEdges, solid, viewHeight, waterMat } from './materials.js';
 import { ImplementModel } from './implement.js';
 import { RobotModel } from './robot.js';
 import { Atmosphere } from './sky.js';
@@ -554,9 +555,11 @@ export class World3D {
 
   // ------------------------------------------------------------------ missie en spoor
   setMission(plan) {
-    this.overlay.traverse((o) => o.geometry?.dispose());
+    this.overlay.traverse((o) => { o.geometry?.dispose(); if (o.isSprite) { o.material.map?.dispose(); o.material.dispose(); } });
     this.overlay.clear();
-    this._path = null;
+    this._path = this._now = null;
+    this._nowSeg = -1;
+    this._mission = plan?.kind === 'veldmissie' ? plan : null;
     if (!plan || !this.hf) return;
     if (plan.kind === 'veldmissie') { this._setFieldMission(plan); return; }
     for (const [a, b] of plan.swaths) {
@@ -575,9 +578,6 @@ export class World3D {
 
   // Veldmissie: toegestaan gebied (stippel), randen per soort, rondjes/banen/bochten/overgangen in eigen kleur
   _setFieldMission(plan) {
-    const segColor = { rondje: [0.30, 0.62, 1.0], baan: [1.0, 1.0, 1.0], bocht: [1.0, 0.62, 0.15],
-      overgang: [0.78, 0.45, 1.0], keren: [1.0, 0.62, 0.15], achteruit: [1.0, 0.37, 0.66], transport: [0.25, 0.9, 0.85],
-      doorgang: [0.72, 0.89, 0.29] };
     const edgeColor = { water: [0.2, 0.55, 1.0], weg: [0.15, 0.15, 0.15], verhard: [0.6, 0.6, 0.6],
       hek: [0.62, 0.38, 0.18], gebouw: [0.85, 0.2, 0.2], boom: [0.2, 0.6, 0.25], perceel: [1.0, 0.82, 0.1],
       open: [0.55, 0.85, 0.35] };
@@ -592,20 +592,81 @@ export class World3D {
         maxSeg: 3, order: ORDER.overlay + 1 }));
     }
     for (const sg of plan.segments) {
-      const c = sg.ok ? segColor[sg.type] ?? [1, 1, 1] : [1.0, 0.15, 0.1];
+      const c = rgb01(segCss(sg));
       this.overlay.add(ribbon(sg.pts, this.hf, c, { width: sg.ok ? (sg.type === 'baan' ? 0.07 : 0.06) : 0.3,
         px: !sg.ok ? 2.6 : sg.implement === 'omlaag' ? 0.9 : sg.type === 'transport' || sg.type === 'doorgang' ? 1.3 : 0.7,
         offset: 0.08, maxSeg: 2, dash: sg.implement === 'omhoog' ? 0.6 : 0, order: ORDER.overlay + 1 }));
     }
-    const first = plan.segments[0]?.pts[0];
-    if (first) {
-      const m = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.3, 16),
-        new THREE.MeshStandardMaterial({ color: 0xb9e34a, emissive: 0xb9e34a, emissiveIntensity: 0.6, roughness: 0.4 }));
-      m.rotation.x = -Math.PI / 2;
-      m.position.set(first[0], first[1], this.hf.at(first[0], first[1]) + 0.75);
-      this.overlay.add(m);
+    // Wat blijft liggen: geel vlak met een rand die ook van ver zichtbaar is
+    const yellow = rgb01(MARK.missed.css);
+    const fill = flatDecal(yellow).clone();
+    fill.transparent = true; fill.opacity = 0.35;
+    for (const p of missedPieces(plan)) {
+      if (p.m2 >= 2) {
+        const m = drapePolygon(p.rings[0], this.hf, fill, { order: ORDER.overlay, offset: 0.07, holes: p.rings.slice(1) });
+        if (m) { m.raycast = () => {}; this.overlay.add(m); }
+      }
+      const edge = ribbon(p.rings[0], this.hf, yellow, { closed: true, width: 0.1, px: 1.4, offset: 0.12, order: ORDER.overlay + 2 });
+      if (edge) this.overlay.add(edge);
+    }
+    const arrows = this._arrows(plan.segments);
+    if (arrows) this.overlay.add(arrows);
+    const e = missionEnds(plan);
+    if (e) {
+      if (!e.same) this.overlay.add(this._endFlag(e.end, 'einde', MARK.end.css));
+      this.overlay.add(this._endFlag(e.start, e.same ? 'begin en einde' : 'begin', MARK.start.css));
     }
     this.trailWidth = plan.settings?.work_width_m ?? 0;
+  }
+
+  // Pijlen op de grond in de rijrichting (banen, rondjes en transport), alles in één geometrie met een kleur per punt
+  _arrows(segments) {
+    const pos = [], col = [];
+    for (const sg of segments) {
+      if (sg.type !== 'baan' && sg.type !== 'rondje' && sg.type !== 'transport') continue;
+      const c = new THREE.Color(segCss(sg));
+      for (const a of arrowsAlong(sg.pts, 30)) {
+        const at = (f, r) => { const x = a.x + a.dx * f + a.dy * r, y = a.y + a.dy * f - a.dx * r; return [x, y, this.hf.at(x, y) + 0.1]; };
+        const tip = at(0.95, 0), back = at(-0.25, 0), l = at(-0.65, -0.5), r = at(-0.65, 0.5);
+        pos.push(...tip, ...l, ...back, ...tip, ...back, ...r);
+        for (let i = 0; i < 6; i++) col.push(c.r, c.g, c.b);
+      }
+    }
+    if (!pos.length) return null;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    this._arrowMat ??= biasPatch(new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }), 0.35);
+    const m = new THREE.Mesh(g, this._arrowMat);
+    m.renderOrder = ORDER.overlay + 2;
+    m.frustumCulled = false;
+    m.raycast = () => {};
+    return m;
+  }
+
+  // Begin of einde van de missie: paal met een naamkaartje dat van elke afstand leesbaar blijft
+  _endFlag(p, text, css) {
+    const g = new THREE.Group(), z = this.hf.at(p[0], p[1]);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 2.4, 10),
+      new THREE.MeshStandardMaterial({ color: css, emissive: css, emissiveIntensity: 0.35, roughness: 0.5 }));
+    pole.rotation.x = Math.PI / 2;
+    pole.position.set(p[0], p[1], z + 1.2);
+    pole.castShadow = true;
+    const tag = tagSprite(text, css);
+    tag.position.set(p[0], p[1], z + 2.4);
+    g.add(pole, tag);
+    return g;
+  }
+
+  // Het stuk waar de robot nu mee bezig is dik en licht; -1 = geen missie bezig
+  setMissionSegment(i) {
+    if (i === this._nowSeg) return;
+    this._nowSeg = i;
+    if (this._now) { this.overlay.remove(this._now); this._now.geometry.dispose(); this._now = null; }
+    const sg = this._mission?.segments[i];
+    if (!sg || !this.hf) return;
+    this._now = ribbon(sg.pts, this.hf, rgb01(MARK.now.css), { width: 0.16, px: 2.4, offset: 0.13, maxSeg: 2, order: ORDER.overlay + 3 });
+    if (this._now) this.overlay.add(this._now);
   }
 
   setPlannedPath(points) {
@@ -734,6 +795,28 @@ function inPolygon(x, y, poly) {
     if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
   }
   return inside;
+}
+
+// Kaartje op een paal ('begin', 'einde'): donkere pil met een gekleurde stip; de onderkant staat op de paal
+function tagSprite(text, css) {
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  const font = '600 34px "Barlow Condensed", "Bahnschrift", "Segoe UI", sans-serif';
+  ctx.font = font;
+  const w = Math.ceil(ctx.measureText(text.toUpperCase()).width) + 66, h = 56;
+  c.width = w; c.height = h;
+  ctx.fillStyle = 'rgba(11,17,21,0.86)'; ctx.beginPath(); ctx.roundRect(1.5, 1.5, w - 3, h - 3, 26); ctx.fill();
+  ctx.strokeStyle = css; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = css; ctx.beginPath(); ctx.arc(28, h / 2, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.font = font; ctx.fillStyle = '#F2F6F7'; ctx.textBaseline = 'middle'; ctx.fillText(text.toUpperCase(), 46, h / 2 + 2);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, sizeAttenuation: false, depthTest: false, transparent: true,
+    fog: false, toneMapped: false }));
+  s.scale.set(w * 0.00034, h * 0.00034, 1);
+  s.center.set(0.5, -0.1);
+  s.renderOrder = 51;
+  s.raycast = () => {};
+  return s;
 }
 
 // Naamkaartje boven een veld: altijd even groot in beeld, dwars door alles heen leesbaar

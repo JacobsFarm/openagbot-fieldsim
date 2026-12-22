@@ -272,7 +272,11 @@ def test_fields_only_connected_through_passages():
     vm = to_veldmissie_farm(p, w)
     assert vm["soort"] == "boerderij" and [d["id"] for d in vm["doorgangen"]] == ["hek_west", "dam"]
     assert any(s["type"] == "doorgang" and s["doorgang"] == "dam" for s in vm["segmenten"])
-    assert json.dumps(farm_view(p)) and len(to_waypoints(p, w)) > 50
+    view = farm_view(p)
+    assert json.dumps(view) and len(to_waypoints(p, w)) > 50
+    # Wat blijft liggen gaat mee naar de kaart, van alle velden samen
+    ring = [Polygon(rings[0], rings[1:]).area for rings in view["missed"]]
+    assert ring and abs(sum(ring) - sum(f["missed_m2"] for f in p["fields"])) < 0.1 * sum(ring) + 2
 
 
 def test_field_without_passage_is_reported_not_driven():

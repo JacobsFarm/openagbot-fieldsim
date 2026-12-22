@@ -1,6 +1,6 @@
 <script>
   // Rijcluster onderin: kompas, stuurhoek, snelheid en accu. Alle waarden komen uit de sim-snapshot.
-  let { robot = null, battery = null, target = null } = $props();
+  let { robot = null, battery = null, target = null, beside = false } = $props();
 
   const MAX = 6;                                     // km/u volle schaal
   const speed = $derived(robot?.speed_kmh ?? 0);
@@ -30,7 +30,7 @@
   });
 </script>
 
-<div class="cluster panel">
+<div class="cluster panel" class:beside>
   <svg class="compass" width="264" height="26" viewBox="0 0 264 26">
     {#each ticks as t}
       <line x1={t.x} x2={t.x} y1={t.major ? 15 : 18} y2="24" stroke="currentColor" stroke-width={t.major ? 1.6 : 1} opacity={t.major ? 0.9 : 0.45} />
@@ -80,6 +80,8 @@
 <style>
   .cluster { left: 50%; bottom: var(--margin); transform: translateX(-50%); padding: 6px 18px 9px; display: flex;
     flex-direction: column; align-items: center; }
+  /* Smal scherm met een open paneel: midden in de ruimte tussen het paneel en de minikaart, anders valt hij over de knoppen */
+  @media (min-width: 1241px) and (max-width: 1390px) { .cluster.beside { left: calc((486px + 100% - 334px) / 2); } }
   .compass { color: var(--ink); overflow: hidden; -webkit-mask-image: linear-gradient(90deg, transparent, #000 22%, #000 78%, transparent); }
   .compass text { font-family: var(--display); font-size: 12px; font-weight: 600; fill: var(--muted); }
   .compass text.north { fill: var(--accent); }

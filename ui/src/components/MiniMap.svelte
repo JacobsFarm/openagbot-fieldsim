@@ -1,11 +1,12 @@
 <script>
   // Minikaart: bovenaanzicht in de kleuren van de 3D-wereld, banen genummerd, robot als pijl.
   // Met een missie zoomt hij in op dat veld; anders de hele wereld. Noorden boven.
+  import { onMount } from 'svelte';
   import { bendPieces, SECTION_COLOR } from '../lib/lanebends.js';
-import { onMount } from 'svelte';
+  import { headOf, MARK, missedPieces, missionEnds, segCss } from '../lib/marks.js';
   import { color, css } from '../theme.js';
 
-  let { scene = null, robot = null, others = [], mission = null, trail = [], doneSwaths = [], current = null, starts = [], width = 300,
+  let { scene = null, robot = null, others = [], mission = null, trail = [], doneSwaths = [], current = null, starts = [], progress = null, width = 300,
     height = 186 } = $props();
   let canvas;
   let scale = $state(0);                 // beeldpunten per meter (voor de schaalbalk)
@@ -96,8 +97,8 @@ import { onMount } from 'svelte';
       }
     }
     if (mission?.kind === 'veldmissie') {
-      const segCol = { rondje: '#4d9eff', baan: 'rgba(255,255,255,0.75)', bocht: '#ff9f26', overgang: '#c873ff',
-        transport: '#40e6d9', doorgang: '#b9e34a', keren: '#ff9f26', achteruit: '#ff5fa8' };
+      const add = (pts) => pts.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
+      const now = progress?.seg ?? -1;
       for (const poly of mission.allowed) poly[0] && (() => {
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
@@ -105,13 +106,30 @@ import { onMount } from 'svelte';
         ctx.closePath(); ctx.strokeStyle = 'rgba(255,240,180,0.8)'; ctx.lineWidth = 1; ctx.stroke();
         ctx.setLineDash([]);
       })();
-      for (const sg of mission.segments) {
+      if (now >= 0) {                        // klaar: groene strook op werkbreedte
         ctx.beginPath();
-        sg.pts.forEach(([x, y], i) => (i ? ctx.lineTo(v.tx(x), v.ty(y)) : ctx.moveTo(v.tx(x), v.ty(y))));
-        ctx.strokeStyle = sg.ok ? segCol[sg.type] ?? '#fff' : '#ff3b2f';
-        ctx.lineWidth = !sg.ok ? 2.2 : sg.type === 'transport' || sg.type === 'doorgang' ? 1.4
+        mission.segments.forEach((sg, i) => {
+          if (i <= now && sg.implement === 'omlaag') add(i < now ? sg.pts : headOf(sg.pts, progress.at));
+        });
+        ctx.strokeStyle = css(color.treated, 0.55); ctx.lineWidth = Math.max(1.2, (mission.settings?.work_width_m ?? 1) * v.s); ctx.stroke();
+      }
+      for (const p of missedPieces(mission)) {
+        ctx.beginPath();
+        for (const ring of p.rings) { add(ring); ctx.closePath(); }
+        ctx.fillStyle = MARK.missed.css; ctx.fill('evenodd');
+      }
+      mission.segments.forEach((sg, i) => {
+        ctx.beginPath(); add(sg.pts);
+        ctx.strokeStyle = i === now ? MARK.now.css : segCss(sg);
+        ctx.globalAlpha = i < now ? 0.25 : sg.type === 'baan' && i !== now ? 0.75 : 1;
+        ctx.lineWidth = !sg.ok || i === now ? 2.2 : sg.type === 'transport' || sg.type === 'doorgang' ? 1.4
           : sg.type === 'baan' || sg.type === 'rondje' ? 0.9 : 0.7;
-        ctx.stroke();
+        ctx.stroke(); ctx.globalAlpha = 1;
+      });
+      const e = missionEnds(mission);
+      for (const [p, c] of e ? [...(e.same ? [] : [[e.end, MARK.end.css]]), [e.start, MARK.start.css]] : []) {
+        ctx.beginPath(); ctx.arc(v.tx(p[0]), v.ty(p[1]), 3.6, 0, Math.PI * 2);
+        ctx.fillStyle = c; ctx.fill(); ctx.strokeStyle = '#0b1114'; ctx.lineWidth = 1.2; ctx.stroke();
       }
     } else if (mission) {
       const w = Math.max(1, mission.entry.werkbreedte_m * v.s * 0.8);
@@ -162,7 +180,7 @@ import { onMount } from 'svelte';
   });
 
   onMount(draw);
-  $effect(() => { scene; robot; others; mission; starts; trail.length; doneSwaths.length; current; draw(); });
+  $effect(() => { scene; robot; others; mission; starts; trail.length; doneSwaths.length; current; progress; draw(); });
 </script>
 
 <div class="map" style="width:{width}px;height:{height}px">

@@ -2,11 +2,12 @@
   // Plattegrond: schermvullend, vlak 2D-bovenaanzicht met alleen lijnen. Perceelgrenzen, veldnamen, missie, spoor
   // en robot; geen texturen, schaduw of luchtfoto. Slepen = schuiven, wiel = zoomen, klik = veld kiezen,
   // dubbelklik = hetzelfde als in 3D (veld openen, robot neerzetten of punt zetten). Noorden boven.
+  import { onMount } from 'svelte';
   import { bendPieces, SECTION_COLOR } from '../lib/lanebends.js';
-import { onMount } from 'svelte';
+  import { arrowsAlong, headOf, MARK, missedPieces, missionEnds, segCss } from '../lib/marks.js';
 
   let { scene = null, robot = null, others = [], center = null, mission = null, trail = [], doneSwaths = [], current = null, selected = null,
-    path = null, points = [], starts = [], activeStart = null, layers = {}, follow = $bindable(false), onPick = null, onSelect = null,
+    path = null, points = [], starts = [], activeStart = null, layers = {}, progress = null, queue = [], inset = null, follow = $bindable(false), onPick = null, onSelect = null,
     onInfo = null } = $props();
   let box, canvas;
   let w = 1, h = 1;                      // schermmaat (px)
@@ -21,8 +22,6 @@ import { onMount } from 'svelte';
     water: 'rgba(79,179,255,0.55)', building: 'rgba(255,255,255,0.10)', ink: '#e9f0f2', muted: '#8fa1aa',
     amber: '#ffb23e', red: '#ff5a4d', blue: '#4fb3ff', line: 'rgba(255,255,255,0.55)',
   };
-  const segCol = { rondje: '#4fb3ff', baan: C.line, bocht: 'rgba(255,255,255,0.28)', overgang: 'rgba(255,255,255,0.28)',
-    keren: 'rgba(255,255,255,0.28)', achteruit: '#ff5fa8', transport: 'rgba(64,230,217,0.7)', doorgang: C.accent };
   const NICE = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
 
   const tx = (x) => w / 2 + (x - cx) * s;
@@ -44,15 +43,18 @@ import { onMount } from 'svelte';
     if (!pts?.length) return;
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
-    // Ruimte laten voor de HUD: links het dok, onder de rijbalk
-    const padX = Math.min(260, w * 0.3), padY = Math.min(240, h * 0.3);
-    s = Math.min((w - padX) / (x1 - x0 || 1), (h - padY) / (y1 - y0 || 1));
-    cx = (x0 + x1) / 2; cy = (y0 + y1) / 2;
+    // Passend maken in het vrije deel van het scherm: naast het open paneel, boven de rijbalk
+    const i = { left: 110, right: 30, top: 80, bottom: 170, ...(inset ?? {}) };
+    if (w - i.left - i.right < 240) { i.left = 20; i.right = 20; }
+    const fw = Math.max(120, w - i.left - i.right), fh = Math.max(120, h - i.top - i.bottom);
+    s = Math.min(fw / (x1 - x0 || 1), fh / (y1 - y0 || 1));
+    cx = (x0 + x1) / 2 - (i.left - i.right) / 2 / s; cy = (y0 + y1) / 2 + (i.top - i.bottom) / 2 / s;
     follow = false;
     schedule();
   }
   export function fitAll() { fit(scene?.area?.length ? scene.area : scene?.fields.flatMap((f) => f.poly)); }
   export function centerOn(x, y) { cx = x; cy = y; s = Math.max(s, 6); follow = false; schedule(); }
+  export function zoom(k) { s = Math.min(300, Math.max(0.02, s * k)); info(); schedule(); }
   export function fitField(id) { fit(scene?.fields.find((f) => f.id === id)?.poly); }
 
   function line(ctx, pts, close = false) {
@@ -68,6 +70,105 @@ import { onMount } from 'svelte';
     const want = 90 / s;
     const m = NICE.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
     onInfo?.({ x: mouse ? wx(mouse[0]) : null, y: mouse ? wy(mouse[1]) : null, field: hover, barM: m, barPx: m * s });
+  }
+
+  let hatch = null;                      // schuine streepjes voor 'blijft liggen'
+  function hatchFill(ctx) {
+    if (hatch) return hatch;
+    const c = document.createElement('canvas');
+    c.width = c.height = 8;
+    const g = c.getContext('2d');
+    g.strokeStyle = MARK.missed.css; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(-2, 6); g.lineTo(6, -2); g.moveTo(2, 10); g.lineTo(10, 2); g.stroke();
+    return (hatch = ctx.createPattern(c, 'repeat'));
+  }
+
+  const add = (ctx, pts) => pts.forEach(([x, y], i) => (i ? ctx.lineTo(tx(x), ty(y)) : ctx.moveTo(tx(x), ty(y))));
+
+  // Veldmissie: wat klaar is als groene strook op werkbreedte, wat blijft liggen gearceerd, de lijnen in de kleuren van
+  // de legenda met pijltjes in de rijrichting, het stuk waar hij nu mee bezig is dik, begin en einde als teken.
+  function drawFieldMission(ctx) {
+    const segs = mission.segments ?? [], now = progress?.seg ?? -1;
+    ctx.setLineDash([3, 4]); ctx.strokeStyle = 'rgba(255,242,184,0.4)'; ctx.lineWidth = 1;
+    for (const poly of mission.allowed ?? []) if (poly[0]) { line(ctx, poly[0], true); ctx.stroke(); }
+    ctx.setLineDash([]);
+
+    if (now >= 0) {
+      ctx.beginPath();
+      segs.forEach((sg, i) => {
+        if (i <= now && sg.implement === 'omlaag') add(ctx, i < now ? sg.pts : headOf(sg.pts, progress.at));
+      });
+      ctx.lineCap = 'butt'; ctx.strokeStyle = C.done; ctx.lineWidth = Math.max(2, (mission.settings?.work_width_m ?? 1) * s);
+      ctx.stroke(); ctx.lineCap = 'round';
+    }
+
+    for (const p of missedPieces(mission)) {
+      ctx.beginPath();
+      for (const ring of p.rings) { add(ctx, ring); ctx.closePath(); }
+      ctx.fillStyle = 'rgba(255,225,74,0.16)'; ctx.fill('evenodd');
+      ctx.fillStyle = hatchFill(ctx); ctx.fill('evenodd');
+      ctx.strokeStyle = MARK.missed.css; ctx.lineWidth = 1.2; ctx.stroke();
+    }
+
+    // Eén pad per soort: een boerderijmissie heeft duizenden stukken en dit tekent bij elke beweging van de robot
+    const groups = new Map();
+    segs.forEach((sg, i) => {
+      if (i === now) return;
+      const key = `${sg.type}|${sg.ok}|${i < now}`;
+      if (!groups.has(key)) groups.set(key, { sg, done: i < now, list: [] });
+      groups.get(key).list.push(sg);
+    });
+    for (const { sg, done, list } of groups.values()) {
+      ctx.beginPath();
+      for (const g of list) add(ctx, g.pts);
+      const work = sg.type === 'baan' || sg.type === 'rondje';
+      ctx.globalAlpha = done ? 0.3 : sg.type === 'baan' ? 0.7 : 1;
+      if (sg.type === 'achteruit') ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = segCss(sg); ctx.lineWidth = !sg.ok ? 3 : work ? Math.min(2, Math.max(1, s * 0.25)) : 1.6;
+      ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+    }
+    if (now >= 0) { line(ctx, segs[now].pts); ctx.strokeStyle = MARK.now.css; ctx.lineWidth = 3; ctx.stroke(); }
+
+    // Pijltjes: pas als de banen ver genoeg uit elkaar liggen om ze te onderscheiden
+    if ((mission.settings?.work_width_m ?? 1) * s > 7) {
+      const every = Math.max(12, 170 / s);
+      segs.forEach((sg, i) => {
+        if (i < now || (sg.type !== 'baan' && sg.type !== 'rondje' && sg.type !== 'transport')) return;
+        ctx.fillStyle = i === now ? MARK.now.css : segCss(sg);
+        for (const a of arrowsAlong(sg.pts, every, 40 / s)) {
+          const x = tx(a.x), y = ty(a.y);
+          if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue;
+          ctx.save(); ctx.translate(x, y); ctx.rotate(Math.atan2(-a.dy, a.dx));
+          ctx.beginPath(); ctx.moveTo(6, 0); ctx.lineTo(-4, 4.2); ctx.lineTo(-2, 0); ctx.lineTo(-4, -4.2); ctx.closePath(); ctx.fill();
+          ctx.restore();
+        }
+      });
+    }
+  }
+
+  function halo(ctx, text, x, y, fill) {
+    ctx.lineWidth = 3.5; ctx.strokeStyle = 'rgba(11,17,20,0.85)'; ctx.strokeText(text, x, y);
+    ctx.fillStyle = fill; ctx.fillText(text, x, y);
+  }
+
+  // Begin (groen, driehoekje) en einde (wit, blokjesvlag): bovenop alles, altijd even groot
+  function drawEnds(ctx) {
+    const e = mission?.kind === 'veldmissie' ? missionEnds(mission) : null;
+    if (!e) return;
+    ctx.font = '600 12px "Barlow", "Segoe UI", Arial'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    const pin = (p, col, text, icon) => {
+      const x = tx(p[0]), y = ty(p[1]) - 20;
+      ctx.beginPath(); ctx.moveTo(x, y + 20); ctx.lineTo(x - 6, y + 7); ctx.lineTo(x + 6, y + 7); ctx.closePath();
+      ctx.fillStyle = col; ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, 10.5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = C.bg; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.fillStyle = C.bg; icon(x, y);
+      halo(ctx, text, x + 15, y, col);
+    };
+    const play = (x, y) => { ctx.beginPath(); ctx.moveTo(x - 3, y - 5); ctx.lineTo(x + 5.5, y); ctx.lineTo(x - 3, y + 5); ctx.closePath(); ctx.fill(); };
+    const flag = (x, y) => { for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) if ((i + j) % 2 === 0) ctx.fillRect(x - 6 + i * 3, y - 4.5 + j * 3, 3, 3); };
+    if (!e.same) pin(e.end, MARK.end.css, 'einde', flag);
+    pin(e.start, MARK.start.css, e.same ? 'begin en einde' : 'begin', play);
   }
 
   function schedule() {
@@ -147,26 +248,17 @@ import { onMount } from 'svelte';
     // Percelen: dunne grens, het gekozen veld in de accentkleur
     const active = selected ?? mission?.field_id ?? null;
     for (const f of scene.fields) {
-      const on = f.id === active, hov = f.id === hover?.id;
+      const on = f.id === active || queue.includes(f.id), hov = f.id === hover?.id;
       line(ctx, f.poly, true);
       ctx.fillStyle = on ? C.accentFill : hov ? C.hover : C.fill; ctx.fill();
       if (layers.boundaries !== false || on) {
-        ctx.strokeStyle = on ? C.accent : C.boundary; ctx.lineWidth = on ? 2.2 : 1.4; ctx.stroke();
+        ctx.strokeStyle = on ? C.accent : C.boundary; ctx.lineWidth = on ? 2.2 : 1.4;
+        ctx.globalAlpha = on && mission ? 0.45 : 1; ctx.stroke(); ctx.globalAlpha = 1;      // de missie moet eruit springen
       }
     }
 
-    if (mission?.kind === 'veldmissie') {
-      ctx.setLineDash([3, 4]); ctx.strokeStyle = 'rgba(255,242,184,0.4)'; ctx.lineWidth = 1;
-      for (const poly of mission.allowed ?? []) if (poly[0]) { line(ctx, poly[0], true); ctx.stroke(); }
-      ctx.setLineDash([]);
-      for (const sg of mission.segments ?? []) {
-        line(ctx, sg.pts);
-        ctx.strokeStyle = sg.ok ? segCol[sg.type] ?? C.line : C.red;
-        if (sg.type === 'achteruit') ctx.setLineDash([4, 3]);
-        ctx.lineWidth = sg.ok ? (sg.type === 'achteruit' ? 1.6 : 1) : 2.4; ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    } else if (mission?.swaths) {
+    if (mission?.kind === 'veldmissie') drawFieldMission(ctx);
+    else if (mission?.swaths) {
       const ww = (mission.entry?.werkbreedte_m ?? 0) * s;
       const every = Math.max(1, Math.ceil(16 / (ww || 1)));
       ctx.font = '500 11px "Barlow", "Segoe UI", Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -183,6 +275,12 @@ import { onMount } from 'svelte';
       });
     }
 
+    if (layers.farm) for (const n of scene.nests ?? []) {        // nest: oranje kring, vol = nu in zijn periode
+      ctx.beginPath(); ctx.arc(tx(n.x), ty(n.y), Math.max(4, n.radius * s), 0, Math.PI * 2);
+      if (n.active) { ctx.fillStyle = 'rgba(255,178,62,0.3)'; ctx.fill(); }
+      ctx.strokeStyle = C.amber; ctx.lineWidth = 1.4; ctx.stroke();
+    }
+
     if (path?.length > 1) {
       ctx.setLineDash([6, 5]); line(ctx, path); ctx.strokeStyle = C.amber; ctx.lineWidth = 1.4; ctx.stroke(); ctx.setLineDash([]);
     }
@@ -194,22 +292,43 @@ import { onMount } from 'svelte';
     }
     if (trail.length > 1) { line(ctx, trail); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.3; ctx.stroke(); }
 
-    // Veldnamen, alleen als ze in het veld passen
+    // Veldnamen, alleen als ze in het veld passen en niet over een andere naam vallen (gekozen velden en grote eerst)
     if (layers.labels !== false) {
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      for (const f of scene.fields) {
+      const taken = [];
+      const free = (x, y, tw, th) => !taken.some((b) => Math.abs(b.x - x) < (b.w + tw) / 2 && Math.abs(b.y - y) < (b.h + th) / 2);
+      const rank = (f) => (f.id === active ? 2e6 : queue.includes(f.id) ? 1e6 : 0) + f.area_ha;
+      for (const f of [...scene.fields].sort((a, b) => rank(b) - rank(a))) {
         const xs = f.poly.map((p) => p[0]), wide = (Math.max(...xs) - Math.min(...xs)) * s;
         const name = String(f.name ?? f.id).toUpperCase();
         ctx.font = '600 14px "Barlow Condensed", "Bahnschrift", "Segoe UI", sans-serif';
-        if (ctx.measureText(name).width + 16 > wide) continue;
+        const tw = ctx.measureText(name).width;
+        if (tw + 16 > wide) continue;
         const x = tx(f.center[0]), y = ty(f.center[1]);
-        ctx.fillStyle = f.id === active ? C.accent : C.ink;
-        ctx.fillText(name, x, y - 7);
+        if (!free(x, y - 7, tw + 8, 15)) continue;
+        taken.push({ x, y: y - 7, w: tw + 8, h: 15 });
+        halo(ctx, name, x, y - 7, f.id === active ? C.accent : C.ink);
+        if (!free(x, y + 9, 50, 12)) continue;
+        taken.push({ x, y: y + 9, w: 50, h: 12 });
         ctx.font = '11.5px "Barlow", "Segoe UI", Arial';
-        ctx.fillStyle = C.muted;
-        ctx.fillText(`${f.area_ha.toFixed(2)} ha`, x, y + 8);
+        halo(ctx, `${f.area_ha.toFixed(2)} ha`, x, y + 8, C.muted);
       }
     }
+
+    // Volgorde van de velden: nummer boven de naam (van de geplande missie, anders van de wachtrij)
+    const route = mission?.farm ? (mission.fields ?? []).map((f) => f.id) : queue;
+    if (route.length > 1) {
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '700 14px "Barlow Condensed", "Bahnschrift", sans-serif';
+      route.forEach((id, i) => {
+        const f = scene.fields.find((q) => q.id === id);
+        if (!f) return;
+        const x = tx(f.center[0]), y = ty(f.center[1]) - 28;
+        ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI * 2); ctx.fillStyle = C.accent; ctx.fill();
+        ctx.strokeStyle = C.bg; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = C.bg; ctx.fillText(String(i + 1), x, y + 0.5);
+      });
+    }
+    drawEnds(ctx);
 
     // Startpunten per veld: genummerd rondje; van het gekozen veld helder, het punt van de geplande missie geel
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -309,7 +428,7 @@ import { onMount } from 'svelte';
     if (scene && fitted !== scene && w > 1) { fitted = scene; hover = null; fitAll(); info(); }
   });
   $effect(() => {
-    scene; robot; others; center; mission; trail.length; doneSwaths.length; current; selected; path; points; starts; activeStart; follow;
+    scene; robot; others; center; mission; trail.length; doneSwaths.length; current; selected; path; points; starts; activeStart; follow; progress; queue;
     layers.boundaries; layers.labels; layers.farm;
     schedule();
   });
