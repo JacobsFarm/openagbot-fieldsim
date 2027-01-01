@@ -88,7 +88,7 @@ jobs:
           dotnet tool install -g vpk --version $env:VPK_VERSION
           vpk pack --packId $env:PACK_ID --packVersion "${{ steps.ver.outputs.version }}" `
             --packDir dist\openagbot-fieldsim --mainExe openagbot-fieldsim.exe `
-            --packTitle "OpenAgbot FieldSim" --packAuthors "Bruut OpenAgbot" `
+            --packTitle "OpenAgbot FieldSim" --packAuthors "Bruut OpenAgbot" --icon packaging\icoon.ico `
             --delta None --outputDir dist\releases
           Get-ChildItem dist\releases | Format-Table Name, Length
 

@@ -42,6 +42,6 @@ exe = EXE(
     exclude_binaries=True,
     name="openagbot-fieldsim",
     console=False,
-    icon=None,
+    icon=os.path.join(ROOT, "packaging", "icoon.ico"),
 )
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="openagbot-fieldsim")
