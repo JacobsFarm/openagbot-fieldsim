@@ -95,7 +95,7 @@ class AbMission(BaseModel):
 
 
 def create_app(sim_app: SimApp) -> FastAPI:
-    app = FastAPI(title="OpenAgbot FieldSim", version="0.2.0")
+    app = FastAPI(title="OpenAgbot FieldSim", version="0.2.1")
 
     def need_sim():
         if sim_app.sim is None:
